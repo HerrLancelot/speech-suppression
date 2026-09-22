@@ -1,0 +1,8 @@
+data/
+checkpoints/
+venv/
+__pycache__/
+*.pyc
+.vscode/
+noise/
+ls_sample/
