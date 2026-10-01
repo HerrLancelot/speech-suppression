@@ -1,0 +1,178 @@
+"""
+splitting.py
+
+Deterministischer Train/Val/Test-Split auf Ebene der Rohquellen
+(Sprecher-ID / Hintergrund-Datei), unabhaengig von der Anzahl der
+spaeter daraus generierten synthetischen Samples. Ausserdem: Auflösung
+von Hintergrund-Kategorien (SONYC-Annotationen / DEMAND-Ordnername)
+fuer die kategorieabhaengigen Abstandsbereiche.
+
+- load_sonyc_category_map() erwartet eine annotations.csv mit einer
+  Spalte "audio_filename" und mehreren Kategorie-Praesenz-Spalten
+  (SONYC-UST-Schema). Die Spaltennamen koennen je nach heruntergeladener
+  Version leicht variieren -- einmal `head -1 annotations.csv` pruefen
+  und CATEGORY_COLUMNS unten anpassen.
+"""
+
+import hashlib
+import csv
+from pathlib import Path
+
+
+def assign_split(identifier, train_frac=0.8, val_frac=0.1):
+    h = int(hashlib.md5(identifier.encode()).hexdigest(), 16)
+    frac = (h % 10000) / 10000
+    if frac < train_frac:
+        return "train"
+    elif frac < train_frac + val_frac:
+        return "val"
+    else:
+        return "test"
+
+
+def extract_speaker_id(file_path):
+    """Erste Komponente des Dateinamens vor '_' oder '-' als Sprecher-ID."""
+    stem = Path(file_path).stem
+    for sep in ("_", "-"):
+        if sep in stem:
+            return stem.split(sep)[0]
+    return stem
+
+
+def build_speech_pool(speech_files, manifest_csv=None):
+    """
+    speech_files: Liste von Dateipfaden.
+    Rueckgabe: dict split -> Liste von {"file":, "speaker_id":}
+    """
+    transcript_by_file = {}
+    if manifest_csv is not None and Path(manifest_csv).exists():
+        with open(manifest_csv, encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                transcript_by_file[row["file"]] = row.get("text")
+ 
+    pool = {"train": [], "val": [], "test": []}
+    for f in speech_files:
+        spk = extract_speaker_id(f)
+        split = assign_split(f"speaker_{spk}")
+        pool[split].append({
+            "file": f,
+            "speaker_id": spk,
+            "text": transcript_by_file.get(f),  # None, falls kein Manifest/Eintrag
+        })
+    return pool
+
+
+DEMAND_FOLDER_TO_CATEGORY = {
+    "NPARK": "nature", "NFIELD": "nature", "NRIVER": "nature",
+    "TBUS": "traffic", "TCAR": "traffic", "TMETRO": "traffic", "STRAFFIC": "traffic",
+    "PSTATION": "public_outdoor", "SPSQUARE": "public_outdoor",
+    # bewusst NICHT gemappt (v.a. Innenraum-Kategorien) -> fallen auf "unknown":
+    # DKITCHEN, DLIVING, DWASHING, OHALLWAY, OMEETING, OOFFICE, PCAFETER, PRESTO
+}
+
+# Anpassen, falls deine annotations.csv andere Spaltennamen hat
+# (einmal `head -1 annotations.csv` pruefen).
+SONYC_CATEGORY_COLUMNS = {
+    "traffic": "1_engine_presence",
+    "machinery": "2_machinery-impact_presence",
+    "impact": "3_non-machinery-impact_presence",
+    "signal": "5_alert-signal_presence",
+    "music": "6_music_presence",
+    "voice": "7_human-voice_presence",
+    "dog": "8_dog_presence",
+}
+
+
+def load_sonyc_category_map(annotations_csv_path):
+    """
+    Liest annotations.csv und liefert dict: dateiname -> Kategorie.
+    Bei mehreren gleichzeitig markierten Kategorien -> "mixed".
+    Bei keiner erkannten Kategorie -> "unknown".
+    Mehrere Annotator-Zeilen pro Datei werden ODER-verknuepft.
+ 
+    Dateien mit erkannter menschlicher Stimme (irgendein
+    Annotator markiert Stimme, egal ob allein oder zusammen mit anderen
+    Kategorien) werden HART ausgeschlossen 
+    """
+    presence = {}       # filename -> set(kategorien, ohne "voice")
+    has_voice = {}       # filename -> bool
+    with open(annotations_csv_path, encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            fname = row.get("audio_filename")
+            if fname is None:
+                continue
+            tags = presence.setdefault(fname, set())
+            has_voice.setdefault(fname, False)
+            for cat, col in SONYC_CATEGORY_COLUMNS.items():
+                if cat == "voice":
+                    if row.get(col) == "1":
+                        has_voice[fname] = True
+                    continue
+                if row.get(col) == "1":
+                    tags.add(cat)
+ 
+    category_map = {}
+    for fname, tags in presence.items():
+        if has_voice[fname]:
+            continue  # Stimme erkannt -> Datei fliegt komplett raus, keine Ausnahme
+        if len(tags) == 0:
+            category_map[fname] = "unknown"
+        elif len(tags) == 1:
+            category_map[fname] = next(iter(tags))
+        else:
+            category_map[fname] = "mixed"
+    return category_map
+
+
+def resolve_category(file_path, corpus_name, sonyc_category_map=None):
+    """Einheitlicher Einstiegspunkt zur Kategorie-Bestimmung, mit Fallback."""
+    if corpus_name == "sonyc" and sonyc_category_map is not None:
+        return sonyc_category_map.get(Path(file_path).name, "unknown")
+    elif corpus_name == "demand":
+        folder = Path(file_path).parent.name
+        return DEMAND_FOLDER_TO_CATEGORY.get(folder, "unknown")
+    return "unknown"
+
+
+def build_background_pool(background_files_with_corpus, sonyc_category_map=None,
+                           scad_clean_map=None):
+    """
+    Rueckgabe: dict split -> Liste von
+        {"file":, "corpus":, "category":, "scad_clean_label":}
+    """
+    pool = {"train": [], "val": [], "test": []}
+    for f, corpus in background_files_with_corpus:
+        category = resolve_category(f, corpus, sonyc_category_map)
+        scad_label = None
+        if corpus == "sonyc" and scad_clean_map is not None:
+            scad_label = scad_clean_map.get(Path(f).name)
+        split = assign_split(f"bgfile_{Path(f).name}")
+        pool[split].append({
+            "file": f, "corpus": corpus, "category": category,
+            "scad_clean_label": scad_label,
+        })
+    return pool
+
+
+CATEGORY_DIST_RANGES = {
+    # DEMAND-Ordner-basierte Kategorien (siehe DEMAND_FOLDER_TO_CATEGORY)
+    "traffic": (5.0, 20.0),
+    "nature": (1.0, 15.0),
+    "public_outdoor": (2.0, 15.0),
+    "machinery": (5.0, 20.0),
+    "mixed": (2.0, 15.0),
+    # AudioSet-Namen aus sonyc_selection.select_clean_sonyc_labels()
+    # (ueber labelmap_sonyc_audioset.xlsx), falls der strengere
+    # SONYC-Selektionsansatz statt load_sonyc_category_map() genutzt wird
+    "Engine": (5.0, 20.0),
+    "Jackhammer": (3.0, 15.0),
+    "Chainsaw": (3.0, 15.0),
+    "Vehicle horn, car horn, honking": (5.0, 20.0),
+    "Siren": (10.0, 30.0),
+    "Music": (1.0, 15.0),
+    "Dog": (1.0, 10.0),
+    # generischer Default
+    "unknown": (1.0, 8.0),
+}
