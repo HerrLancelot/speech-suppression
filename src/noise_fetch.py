@@ -18,6 +18,7 @@ import io
 import os
 import tarfile
 import zipfile
+import time 
 
 import requests
 
@@ -57,81 +58,104 @@ def demand_download(categories, out_dir, sr="16k"):
         print(f"  -> extrahiert nach {extract_dir}")
 
 
-def _load_sonyc_voice_flags(out_dir):
-    """Lädt annotations.csv (klein) und liefert Set der Dateinamen OHNE
-    erkannte Sprache (7_human-voice_presence == 0), aggregiert über alle
-    Annotationen einer Datei (falls irgendein Annotator Stimme markiert
-    hat, wird die Datei ausgeschlossen)."""
+VOICE_COL = "7_human-voice_presence"
+
+
+def _load_sonyc_meta(out_dir):
+    """Liefert (erlaubte Dateien ohne Stimme, Metadaten pro Datei)."""
     ann_path = os.path.join(out_dir, "annotations.csv")
     if not os.path.exists(ann_path):
         print("Lade annotations.csv ...")
-        r = requests.get(SONYC_ANNOTATIONS_URL)
+        r = requests.get(SONYC_ANNOTATIONS_URL, timeout=(10, 120))
         r.raise_for_status()
         os.makedirs(out_dir, exist_ok=True)
         with open(ann_path, "wb") as f:
             f.write(r.content)
 
-    voice_flag = {}
+    has_voice, meta = {}, {}
     with open(ann_path, encoding="utf-8") as f:
-        for row in csv.DictReader(f):
-            fname = row["audio_filename"]
-            has_voice = row.get("7_human-voice_presence", "0") == "1"
-            voice_flag[fname] = voice_flag.get(fname, False) or has_voice
+        reader = csv.DictReader(f)
+        assert VOICE_COL in reader.fieldnames, \
+            f"Spalte {VOICE_COL} fehlt. Vorhanden: {reader.fieldnames}"
+        for row in reader:
+            fn = row["audio_filename"]
+            meta[fn] = (row["split"], row["sensor_id"])
+            has_voice.setdefault(fn, False)
+            if row[VOICE_COL] == "1":          # -1 (nicht annotiert) wird ignoriert
+                has_voice[fn] = True
 
-    return {f for f, has_voice in voice_flag.items() if not has_voice}
+    allowed = {fn for fn, v in has_voice.items() if not v}
+    print(f"{len(allowed)} von {len(has_voice)} Dateien ohne Stimmen-Annotation")
+    return allowed, meta
 
 
-def sonyc_stream_shard(shard_idx, out_dir, n_remaining, allowed_files=None):
-    """Streamt einen SONYC-Audio-Shard und bricht ab, sobald n_remaining
-    passende Dateien extrahiert wurden -- lädt NICHT den ganzen Shard."""
+def sonyc_stream_shard(shard_idx, out_dir, n_remaining, allowed_files=None,
+                       retries=5):
     url = f"{SONYC_BASE}/audio-{shard_idx}.tar.gz?download=1"
-    r = requests.get(url, stream=True)
-    r.raise_for_status()
-
-    extracted = 0
-    with tarfile.open(fileobj=r.raw, mode="r|gz") as tar:
-        for member in tar:
-            if not member.isfile():
-                continue
-            fname = os.path.basename(member.name)
-            if allowed_files is not None and fname not in allowed_files:
-                continue
-
-            fobj = tar.extractfile(member)
-            if fobj is None:
-                continue
-            with open(os.path.join(out_dir, fname), "wb") as out_f:
-                out_f.write(fobj.read())
-
-            extracted += 1
-            if extracted >= n_remaining:
-                break  # Verbindung wird beim Verlassen des with-Blocks geschlossen
-
-    r.close()
-    return extracted
+    for attempt in range(1, retries + 1):
+        try:
+            extracted, kept = 0, []
+            with requests.get(url, stream=True, timeout=(10, 60)) as r:
+                r.raise_for_status()
+                with tarfile.open(fileobj=r.raw, mode="r|gz") as tar:
+                    for member in tar:
+                        if not member.isfile():
+                            continue
+                        fname = os.path.basename(member.name)
+                        if not fname.endswith(".wav"):
+                            continue
+                        if allowed_files is not None and fname not in allowed_files:
+                            continue
+                        target = os.path.join(out_dir, fname)
+                        fobj = tar.extractfile(member)
+                        if fobj is None:
+                            continue
+                        if not os.path.exists(target):      # Resume: Vorhandenes überspringen
+                            with open(target, "wb") as out_f:
+                                out_f.write(fobj.read())
+                        kept.append(fname)
+                        extracted += 1
+                        if extracted >= n_remaining:
+                            break
+            return kept
+        except (requests.RequestException, tarfile.TarError, EOFError, OSError) as e:
+            print(f"  Shard {shard_idx}, Versuch {attempt}/{retries} fehlgeschlagen: {e}")
+            time.sleep(10 * attempt)
+    raise RuntimeError(f"Shard {shard_idx} nach {retries} Versuchen nicht ladbar")
 
 
 def sonyc_fetch(args):
     os.makedirs(args.out, exist_ok=True)
-    allowed = _load_sonyc_voice_flags(args.out) if args.exclude_voice else None
+    allowed, meta = _load_sonyc_meta(args.out) if args.exclude_voice else (None, None)
+    if meta is None:
+        _, meta = _load_sonyc_meta(args.out)
+    manifest_path = os.path.join(args.out, "manifest.csv")
 
-    if args.full:
-        # Kompletten Datensatz laden: alle Shards vollständig ziehen
-        for shard in range(SONYC_N_SHARDS):
-            print(f"Lade Shard {shard}/{SONYC_N_SHARDS - 1} ...")
-            got = sonyc_stream_shard(shard, args.out, n_remaining=10**9,
-                                       allowed_files=allowed)
-            print(f"  -> {got} Dateien extrahiert")
-    else:
-        # Test: über Shards iterieren, bis n Dateien erreicht sind
-        remaining = args.n
-        for shard in range(SONYC_N_SHARDS):
-            if remaining <= 0:
-                break
-            print(f"Streame Shard {shard}, benötige noch {remaining} Dateien ...")
-            got = sonyc_stream_shard(shard, args.out, remaining, allowed)
-            remaining -= got
-        print(f"Fertig: {args.n - remaining} Dateien in {args.out}")
+    remaining = 10**9 if args.full else args.n
+    all_kept = []
+    for shard in range(SONYC_N_SHARDS):
+        if remaining <= 0:
+            break
+        marker = os.path.join(args.out, f".shard_{shard}.done")
+        if args.full and os.path.exists(marker):
+            print(f"Shard {shard} bereits fertig, überspringe.")
+            continue
+        print(f"Shard {shard}/{SONYC_N_SHARDS - 1} ...")
+        kept = sonyc_stream_shard(shard, args.out, remaining, allowed)
+        all_kept += kept
+        remaining -= len(kept)
+        print(f"  -> {len(kept)} Dateien")
+        if args.full:
+            open(marker, "w").close()
+
+    # Manifest: welche Datei gehört zu welchem Split/Sensor
+    new = not os.path.exists(manifest_path)
+    with open(manifest_path, "a", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(["audio_filename", "split", "sensor_id"])
+        for fn in all_kept:
+            w.writerow([fn, *meta[fn]])
 
 
 def main():

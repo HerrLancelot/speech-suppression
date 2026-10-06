@@ -6,3 +6,4 @@ __pycache__/
 .vscode/
 noise/
 ls_sample/
+.venv/
