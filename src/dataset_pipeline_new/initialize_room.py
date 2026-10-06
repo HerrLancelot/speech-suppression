@@ -136,6 +136,8 @@ def generate_scene(speech_entry, background_entries,
             "corpus": entry.get("corpus"),
             "category": entry.get("category"),
             "scad_clean_label": entry.get("scad_clean_label"),
+            "clip_type": entry.get("clip_type"),
+            "onset_s": entry.get("onset_s"),
             "text": None,
         })
 

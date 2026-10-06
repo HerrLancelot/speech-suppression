@@ -136,11 +136,36 @@ def resolve_category(file_path, corpus_name, sonyc_category_map=None):
     return "unknown"
 
 
+def load_idmt_entries(manifest_csv):
+    """
+    Liest idmt_manifest.csv (Spalten: path, split, kind, exclude) und liefert
+    dict split -> Liste von Eintraegen. Der Split kommt AUS DEM MANIFEST
+    (offizieller IDMT-Split + sitzungsweise Val-Abzweigung), nicht aus
+    assign_split(), weil ein Datei-Hash Ereignisse/Sitzungen/Mikrofon-
+    Duplikate ueber Train/Test verteilen wuerde. Sprach-Clips (exclude)
+    werden hier nochmals hart verworfen.
+    """
+    pool = {"train": [], "val": [], "test": []}
+    with open(manifest_csv, encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            if str(row.get("exclude", "False")).lower() in ("true", "1"):
+                continue
+            pool[row["split"]].append({
+                "file": row["path"],
+                "corpus": "idmt",
+                "category": "road_vehicle" if row["kind"] == "vehicle_event" else "road_bg",
+                "scad_clean_label": None,
+                "clip_type": "event",      # kurzer Clip, wird NICHT gelooped
+            })
+    return pool
+
+
 def build_background_pool(background_files_with_corpus, sonyc_category_map=None,
-                           scad_clean_map=None):
+                           scad_clean_map=None, idmt_pool=None):
     """
     Rueckgabe: dict split -> Liste von
-        {"file":, "corpus":, "category":, "scad_clean_label":}
+        {"file":, "corpus":, "category":, "scad_clean_label":, "clip_type":}
+    idmt_pool: Ergebnis von load_idmt_entries() (fester Split aus dem Manifest).
     """
     pool = {"train": [], "val": [], "test": []}
     for f, corpus in background_files_with_corpus:
@@ -152,7 +177,11 @@ def build_background_pool(background_files_with_corpus, sonyc_category_map=None,
         pool[split].append({
             "file": f, "corpus": corpus, "category": category,
             "scad_clean_label": scad_label,
+            "clip_type": "bed",
         })
+    if idmt_pool is not None:
+        for split in pool:
+            pool[split].extend(idmt_pool[split])
     return pool
 
 
@@ -173,6 +202,9 @@ CATEGORY_DIST_RANGES = {
     "Siren": (10.0, 30.0),
     "Music": (1.0, 15.0),
     "Dog": (1.0, 10.0),
+    # IDMT-Traffic (Strassenaufnahmen)
+    "road_vehicle": (5.0, 20.0),
+    "road_bg": (5.0, 20.0),
     # generischer Default
     "unknown": (1.0, 8.0),
 }

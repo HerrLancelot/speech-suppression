@@ -20,7 +20,8 @@ import pyroomacoustics as pra
 import audio_prep
 import initialize_room as ir
 import metadata
-from splitting import build_speech_pool, build_background_pool, load_sonyc_category_map
+from splitting import (build_speech_pool, build_background_pool,
+                       load_sonyc_category_map, load_idmt_entries)
 
 
 # ---------------------------------------------------------------------------
@@ -33,6 +34,7 @@ SONYC_FILES = list(Path("./noise/sonyc").glob("*.wav"))
 DEMAND_FILES = list(Path("./noise/demand").glob("*/*.wav"))               
 SONYC_ANNOTATIONS_CSV = "./noise/sonyc/annotations.csv"       
 SONYC_LABELMAP_XLSX = "./labelmap_sonyc_audioset.xlsx"             
+IDMT_MANIFEST = "./noise/idmt_manifest.csv"   # aus der IDMT-Vorbereitung (VAD + Split)
 
 TARGET_SR = 16000
 TARGET_LEN_SEC = 10.0
@@ -48,8 +50,19 @@ SOURCE_HEIGHT = 1.6
 ROOM_DIM = [50, 50, 4]               # gross genug fuer den groessten geplanten bg-Abstand
 FLOOR_MATERIAL = pra.Material("rough_concrete")  # literaturbasiert waehlen/anpassen
 
+# Ziel-RMS je Hintergrundquelle VOR der Simulation (None = Rohpegel behalten).
+# Sonst bestimmt die Rohlautstaerke der Datei (Datensatz-abhaengig), welche
+# Quelle die Hintergrund-Summe dominiert; der SNR-Faktor in simulate() gilt
+# nur fuer die Summe aller Hintergruende.
+BG_REF_RMS = 0.05
+EVENT_FADE_SEC = 0.03
+
+# Gewichte, mit denen Hintergrundquellen pro Korpus gezogen werden
+# (sonst dominiert der Korpus mit den meisten Dateien).
+CORPUS_WEIGHTS = {"sonyc": 1.0, "demand": 1.0, "idmt": 1.0}
+
 N_SAMPLES = {"train": 2000, "val": 300, "test": 300}
-CORPUS_BATCH = "v1_librispeech_sonyc_demand"
+CORPUS_BATCH = "v2_librispeech_sonyc_demand_idmt"
 GLOBAL_SEED = 42
 OUT_DIR = "dataset_out"
 
@@ -79,8 +92,31 @@ def load_speech_entry(entry, rng):
 
 def load_background_entry(entry, rng):
     raw = _load_raw(entry["file"], TARGET_SR)
-    prepped = audio_prep.prepare_background(raw, TARGET_LEN, rng)
-    return {**entry, "signal": prepped}
+    if entry.get("clip_type", "bed") == "event":
+        prepped, onset = audio_prep.prepare_event(
+            raw, TARGET_LEN, rng,
+            fade_len=int(EVENT_FADE_SEC * TARGET_SR), ref_rms=BG_REF_RMS,
+        )
+        return {**entry, "signal": prepped, "onset_s": onset / TARGET_SR}
+    prepped = audio_prep.prepare_background(raw, TARGET_LEN, rng, ref_rms=BG_REF_RMS)
+    return {**entry, "signal": prepped, "onset_s": 0.0}
+
+
+def sample_background_indices(by_corpus, n, rng):
+    """Zieht n verschiedene Hintergrund-Indizes, Korpus gewichtet (CORPUS_WEIGHTS),
+    innerhalb des Korpus gleichverteilt. by_corpus: dict corpus -> Liste von Indizes."""
+    corpora = [c for c in by_corpus if CORPUS_WEIGHTS.get(c, 0) > 0]
+    available = sum(len(by_corpus[c]) for c in corpora)
+    n = min(n, available)
+    w = np.array([CORPUS_WEIGHTS[c] for c in corpora], dtype=float)
+    w /= w.sum()
+    chosen = []
+    while len(chosen) < n:
+        c = corpora[rng.choice(len(corpora), p=w)]
+        j = by_corpus[c][rng.integers(0, len(by_corpus[c]))]
+        if j not in chosen:
+            chosen.append(j)
+    return chosen
 
 
 # 4) POOLS AUFBAUEN (einmalig, Split-Zuordnung passiert HIER)
@@ -112,8 +148,14 @@ def build_pools():
         [(str(f), "sonyc") for f in SONYC_FILES]
         + [(str(f), "demand") for f in DEMAND_FILES]
     )
+    idmt_pool = None
+    if Path(IDMT_MANIFEST).exists():
+        idmt_pool = load_idmt_entries(IDMT_MANIFEST)
+        print("IDMT-Eintraege (nach Ausschluss):",
+              {s: len(v) for s, v in idmt_pool.items()})
     background_pool = build_background_pool(
-        background_files_with_corpus, sonyc_category_map, scad_clean_map
+        background_files_with_corpus, sonyc_category_map, scad_clean_map,
+        idmt_pool=idmt_pool,
     )
  
     for split in ("train", "val", "test"):
@@ -134,6 +176,10 @@ def generate_split(split, n_samples, speech_entries, background_entries, base_se
     out_audio_dir = Path(OUT_DIR) / split
     n_clipped = 0
 
+    by_corpus = {}
+    for idx, e in enumerate(background_entries):
+        by_corpus.setdefault(e["corpus"], []).append(idx)
+
     for i in range(n_samples):
         sample_id = f"{split}_{i:06d}"
         rng = np.random.default_rng(base_seed + hash(sample_id) % (2**31))
@@ -143,7 +189,7 @@ def generate_split(split, n_samples, speech_entries, background_entries, base_se
 
         # Kandidaten fuer Hintergrund vorbereiten (Signal wird erst hier geladen)
         n_candidates = min(len(background_entries), max(N_BG_SOURCES_RANGE) + 2)
-        candidate_idx = rng.choice(len(background_entries), size=n_candidates, replace=False)
+        candidate_idx = sample_background_indices(by_corpus, n_candidates, rng)
         bg_candidates = [load_background_entry(background_entries[j], rng) for j in candidate_idx]
 
         sources = ir.generate_scene(

@@ -30,14 +30,40 @@ def prepare_speech(signal, target_len):
     return np.pad(signal, (0, target_len - len(signal)))  # Stille am Ende, kein Loop
 
 
-def prepare_background(signal, target_len, rng, fade_len=200):
+def prepare_background(signal, target_len, rng, fade_len=200, ref_rms=None):
+    """Dauerhintergrund ("bed"): zufaelliger Ausschnitt bzw. Loop auf Ziel-Laenge.
+    ref_rms: optionaler Ziel-RMS (None = Rohpegel der Datei behalten)."""
     if len(signal) >= target_len:
         start = rng.integers(0, len(signal) - target_len + 1)
-        return signal[start:start + target_len]
-    # Loopen, um die Ziel-Länge zu erreichen
-    reps = int(np.ceil(target_len / len(signal)))
-    looped = np.tile(signal, reps)
-    return looped[:target_len]
+        out = signal[start:start + target_len]
+    else:
+        # Loopen, um die Ziel-Länge zu erreichen
+        reps = int(np.ceil(target_len / len(signal)))
+        out = np.tile(signal, reps)[:target_len]
+    if ref_rms is not None:
+        out = out * (ref_rms / rms(out))   # neues Array, Cache bleibt unveraendert
+    return out.astype(np.float32)
+
+
+def prepare_event(signal, target_len, rng, fade_len=480, ref_rms=None):
+    """Kurzer Clip ("event", z.B. IDMT-Vorbeifahrt): KEIN Loop. Der Clip wird
+    mit Fade-in/-out an einer zufaelligen Position in einen stillen Frame der
+    Laenge target_len gesetzt. ref_rms bezieht sich auf den Clip selbst
+    (aktiver Teil), nicht auf den Frame mit Nullen.
+    Rueckgabe: (frame, onset_in_samples)"""
+    sig = np.array(signal[:target_len], dtype=np.float32)   # Kopie, Cache bleibt unveraendert
+    if ref_rms is not None:
+        sig = (sig * (ref_rms / rms(sig))).astype(np.float32)
+    n = len(sig)
+    fl = min(fade_len, n // 2)
+    if fl > 0:
+        ramp = np.linspace(0.0, 1.0, fl, dtype=np.float32)
+        sig[:fl] *= ramp
+        sig[-fl:] *= ramp[::-1]
+    onset = int(rng.integers(0, target_len - n + 1))
+    frame = np.zeros(target_len, dtype=np.float32)
+    frame[onset:onset + n] = sig
+    return frame, onset
 
 
 def peak_diagnostics(mixture, speech_target, background_target):
