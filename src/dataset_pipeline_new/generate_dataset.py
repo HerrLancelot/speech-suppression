@@ -20,7 +20,7 @@ import pyroomacoustics as pra
 import audio_prep
 import initialize_room as ir
 import metadata
-from splitting import (build_speech_pool, build_background_pool,
+from splitting import (build_speech_pool_from_manifests, build_background_pool,
                        load_sonyc_category_map, load_idmt_entries)
 
 
@@ -28,8 +28,14 @@ from splitting import (build_speech_pool, build_background_pool,
 # 1) KONFIGURATION -- hier anpassen
 # ---------------------------------------------------------------------------
 
-LIBRISPEECH_FILES = list(Path("./ls_sample/audio").glob("*.wav")) 
-LIBRISPEECH_MANIFEST = "./ls_sample/manifest.csv"     
+# Je ein Manifest pro offiziellem, sprecherdisjunktem LibriSpeech-Split
+# (gebaut mit build_librispeech_manifest.py). dev-clean = der "val"-Split --
+# LibriSpeech nennt Validation nur "dev" statt "val", ist derselbe Zweck.
+LIBRISPEECH_MANIFESTS = {
+    "train": "./manifest_train.csv",   # aus train-clean-100
+    "val":   "./manifest_val.csv",     # aus dev-clean
+    "test":  "./manifest_test.csv",    # aus test-clean
+}
 SONYC_FILES = list(Path("./noise/sonyc").glob("*.wav"))                    
 DEMAND_FILES = list(Path("./noise/demand").glob("*/*.wav"))               
 SONYC_ANNOTATIONS_CSV = "./noise/sonyc/annotations.csv"       
@@ -61,6 +67,10 @@ EVENT_FADE_SEC = 0.03
 # (sonst dominiert der Korpus mit den meisten Dateien).
 CORPUS_WEIGHTS = {"sonyc": 1.0, "demand": 1.0, "idmt": 1.0}
 
+CONVERSATION_PROB = 0.3          # Anteil Szenen mit 2 Sprechern/Positionen
+N_CONVERSATION_POSITIONS = 2     # fest: 2 Sprecher, je 1 Turn (kein Bereich mehr noetig)
+SHORT_UTT_MAX_S = 4.0            # Pool-Filter fuer Conversation-Turns (manifest duration_s)
+
 N_SAMPLES = {"train": 2000, "val": 300, "test": 300}
 CORPUS_BATCH = "v2_librispeech_sonyc_demand_idmt"
 GLOBAL_SEED = 42
@@ -84,8 +94,12 @@ def _load_raw(path_str, sr):
     return sig.astype(np.float32)
 
 
-def load_speech_entry(entry, rng):
+def load_speech_entry(entry, rng, conversation=False):
     raw = _load_raw(entry["file"], TARGET_SR)
+    if conversation:
+        # kein Crop/Pad hier -- bei <=SHORT_UTT_MAX_S langen Turns + Gap
+        # passt die Summe ohnehin in TARGET_LEN; finales Cropping macht simulate()
+        return {**entry, "signal": raw}
     prepped = audio_prep.prepare_speech(raw, TARGET_LEN)
     return {**entry, "signal": prepped}
 
@@ -119,11 +133,19 @@ def sample_background_indices(by_corpus, n, rng):
     return chosen
 
 
+def build_conversation_pool(speech_pool):
+    """Teilmenge des Speech-Pools mit Utterances <= SHORT_UTT_MAX_S, damit
+    2 Turns + Gap sicher in TARGET_LEN passen (siehe manifest's duration_s)."""
+    return {
+        split: [e for e in entries if e.get("duration_s", 999) <= SHORT_UTT_MAX_S]
+        for split, entries in speech_pool.items()
+    }
+
+
 # 4) POOLS AUFBAUEN (einmalig, Split-Zuordnung passiert HIER)
 def build_pools():
-    speech_pool = build_speech_pool(
-        [str(f) for f in LIBRISPEECH_FILES], manifest_csv=LIBRISPEECH_MANIFEST
-    )
+    speech_pool = build_speech_pool_from_manifests(LIBRISPEECH_MANIFESTS)
+    conversation_pool = build_conversation_pool(speech_pool)
  
     sonyc_category_map = None
     scad_clean_map = None
@@ -160,18 +182,23 @@ def build_pools():
  
     for split in ("train", "val", "test"):
         n_scad = sum(1 for e in background_pool[split] if e["scad_clean_label"])
-        print(f"[{split}] Sprecher-Dateien: {len(speech_pool[split])}, "
+        print(f"[{split}] Sprecher-Dateien: {len(speech_pool[split])} "
+              f"(davon {len(conversation_pool[split])} <= {SHORT_UTT_MAX_S}s fuer Conversation), "
               f"Hintergrund-Dateien: {len(background_pool[split])} "
               f"(davon {n_scad} SCAD-tauglich)")
  
-    return speech_pool, background_pool
+    return speech_pool, conversation_pool, background_pool
 
 
 # 5) GENERIERUNGS-LOOP FUER EINEN SPLIT
-def generate_split(split, n_samples, speech_entries, background_entries, base_seed):
+def generate_split(split, n_samples, speech_entries, conversation_entries,
+                    background_entries, base_seed):
     if len(speech_entries) == 0 or len(background_entries) == 0:
         print(f"[{split}] uebersprungen -- Pool leer (Sprache oder Hintergrund).")
         return
+    if len(conversation_entries) < 2:
+        print(f"[{split}] Warnung: Conversation-Pool hat nur {len(conversation_entries)} "
+              f"Utterance(n) <= {SHORT_UTT_MAX_S}s -- Conversation-Szenen werden uebersprungen.")
 
     out_audio_dir = Path(OUT_DIR) / split
     n_clipped = 0
@@ -184,8 +211,20 @@ def generate_split(split, n_samples, speech_entries, background_entries, base_se
         sample_id = f"{split}_{i:06d}"
         rng = np.random.default_rng(base_seed + hash(sample_id) % (2**31))
 
-        speech_raw = speech_entries[rng.integers(0, len(speech_entries))]
-        speech_entry = load_speech_entry(speech_raw, rng)
+        # 2 Sprecher/Positionen, je 1 Turn (nicht mehr -- siehe Poolgroessen-Check oben)
+        is_conversation = len(conversation_entries) >= 2 and rng.random() < CONVERSATION_PROB
+
+        if is_conversation:
+            turn_idx = rng.choice(len(conversation_entries), size=2, replace=False)
+            speech_entries_for_scene = [
+                load_speech_entry(conversation_entries[j], rng, conversation=True)
+                for j in turn_idx
+            ]
+            speech_entry = None
+        else:
+            speech_raw = speech_entries[rng.integers(0, len(speech_entries))]
+            speech_entry = load_speech_entry(speech_raw, rng)
+            speech_entries_for_scene = None
 
         # Kandidaten fuer Hintergrund vorbereiten (Signal wird erst hier geladen)
         n_candidates = min(len(background_entries), max(N_BG_SOURCES_RANGE) + 2)
@@ -194,6 +233,7 @@ def generate_split(split, n_samples, speech_entries, background_entries, base_se
 
         sources = ir.generate_scene(
             speech_entry=speech_entry,
+            speech_entries=speech_entries_for_scene,
             background_entries=bg_candidates,
             speech_dist_range=SPEECH_DIST_RANGE,
             n_bg_sources_range=N_BG_SOURCES_RANGE,
@@ -201,6 +241,10 @@ def generate_split(split, n_samples, speech_entries, background_entries, base_se
             source_height=SOURCE_HEIGHT,
             rng=rng,
             default_bg_dist_range=DEFAULT_BG_DIST_RANGE,
+            simulate_conversation=is_conversation,
+            n_conversation_positions=N_CONVERSATION_POSITIONS,
+            fs=TARGET_SR,
+            target_len_s=TARGET_LEN_SEC,
         )
 
         room = ir.initialize_room(
@@ -249,7 +293,7 @@ def generate_split(split, n_samples, speech_entries, background_entries, base_se
 
 
 def main():
-    speech_pool, background_pool = build_pools()
+    speech_pool, conversation_pool, background_pool = build_pools()
 
     for split in ("train", "val", "test"):
         t0 = time.time()
@@ -257,6 +301,7 @@ def main():
             split=split,
             n_samples=N_SAMPLES[split],
             speech_entries=speech_pool[split],
+            conversation_entries=conversation_pool[split],
             background_entries=background_pool[split],
             base_seed=GLOBAL_SEED,
         )

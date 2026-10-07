@@ -80,37 +80,95 @@ def _polar_to_pos(r, theta, height):
     return [r * np.cos(theta), r * np.sin(theta), height], r, theta
 
 
-def generate_scene(speech_entry, background_entries,
-                    speech_dist_range, n_bg_sources_range,
-                    mic_height, source_height, rng,
-                    default_bg_dist_range=(1.0, 8.0)):
+def _apply_edge_fade(segment, fs, fade_ms=8):
+    """Kurzer Fade an beiden Enden, verhindert Klick-Artefakte am Schnitt."""
+    fade_len = min(int(fs * fade_ms / 1000), len(segment) // 2)
+    window = np.ones(len(segment))
+    ramp = 0.5 * (1 - np.cos(np.linspace(0, np.pi, fade_len)))
+    window[:fade_len] *= ramp
+    window[-fade_len:] *= ramp[::-1]
+    return segment * window
+
+
+def generate_scene(speech_entry=None, speech_entries=None, background_entries=None,
+                    speech_dist_range=(1.0, 3.0), n_bg_sources_range=(1, 4),
+                    mic_height=1.2, source_height=1.6, rng=None,
+                    default_bg_dist_range=(1.0, 8.0),
+                    simulate_conversation=False,
+                    n_conversation_positions=2,
+                    turn_gap_range=(0.1, 0.5),
+                    fs=16000,
+                    target_len_s=None):
     """
-    speech_entry: dict mit mind. "signal", "file", "speaker_id"
+    Nicht-Conversation-Fall: speech_entry (ein dict mit "signal"/"file"/...).
+    Conversation-Fall: speech_entries (Liste mehrerer fertig segmentierter
+        LibriSpeech-Utterances, je eine pro Turn; Speaker-ID irrelevant,
+        kann gleich oder unterschiedlich sein). Jede Utterance ist bereits
+        ein sauber geschnittenes Snippet (LibriSpeech selbst schneidet nur
+        an Stille/Satzgrenzen) -- es wird NICHT mehr innerhalb eines
+        Signals geschnitten, nur noch zwischen Dateien mit zeitlichem
+        Abstand (turn_gap_range) alterniert.
     background_entries: Liste von dicts mit "signal", "file", "corpus",
                          "category" (bereits geladene/vorbereitete Signale)
 
     Nutzt CATEGORY_DIST_RANGES fuer die Hintergrund-Platzierung; Kategorien
     ohne Eintrag dort fallen auf default_bg_dist_range zurueck.
     """
-    speech_pos, speech_r, speech_theta = _polar_to_pos(
-        r=rng.uniform(*speech_dist_range),
-        theta=rng.uniform(0, 2 * np.pi),
-        height=source_height,
-    )
+    if simulate_conversation:
+        # feste "Sprecher-Slots" fuer diese Szene, zwischen denen hin- und
+        # hergesprungen wird (z.B. 2 Positionen = zwei Gespraechspartner)
+        slots = []
+        for _ in range(n_conversation_positions):
+            pos, r, theta = _polar_to_pos(
+                r=rng.uniform(*speech_dist_range),
+                theta=rng.uniform(0, 2 * np.pi),
+                height=source_height,
+            )
+            slots.append((pos, r, theta))
 
-    sources = [{
-        "pos": speech_pos,
-        "distance": speech_r,
-        "azimuth": speech_theta,
-        "signal": speech_entry["signal"],
-        "delay": 0,
-        "role": "speech",
-        "file": speech_entry["file"],
-        "speaker_id": speech_entry.get("speaker_id"),
-        "corpus": speech_entry.get("corpus", "speech"),
-        "category": None,
-        "text": speech_entry.get("text"),
-    }]
+        sources = []
+        t_cursor = 0.0
+        for turn_idx, entry in enumerate(speech_entries):
+            if turn_idx > 0 and target_len_s is not None and t_cursor >= target_len_s:
+                break
+            seg = _apply_edge_fade(entry["signal"], fs)  # guenstige Absicherung, Datei-Raender sind ohnehin meist leise
+            pos, r, theta = slots[turn_idx % n_conversation_positions]
+            sources.append({
+                "pos": pos,
+                "distance": r,
+                "azimuth": theta,
+                "signal": seg,
+                "delay": t_cursor,            # Startzeitpunkt des Turns in der Szene
+                "role": "speech",
+                "file": entry["file"],
+                "speaker_id": entry.get("speaker_id"),
+                "corpus": entry.get("corpus", "speech"),
+                "category": None,
+                "text": entry.get("text"),
+                "turn_idx": turn_idx,
+                "position_slot": turn_idx % n_conversation_positions,
+            })
+            t_cursor += len(seg) / fs + rng.uniform(*turn_gap_range)
+    else:
+        speech_pos, speech_r, speech_theta = _polar_to_pos(
+            r=rng.uniform(*speech_dist_range),
+            theta=rng.uniform(0, 2 * np.pi),
+            height=source_height,
+        )
+
+        sources = [{
+            "pos": speech_pos,
+            "distance": speech_r,
+            "azimuth": speech_theta,
+            "signal": speech_entry["signal"],
+            "delay": 0,
+            "role": "speech",
+            "file": speech_entry["file"],
+            "speaker_id": speech_entry.get("speaker_id"),
+            "corpus": speech_entry.get("corpus", "speech"),
+            "category": None,
+            "text": speech_entry.get("text"),
+        }]
 
     n_bg = rng.integers(*n_bg_sources_range)
     n_bg = min(n_bg, len(background_entries))  # nicht mehr ziehen als vorhanden

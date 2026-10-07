@@ -44,22 +44,54 @@ def build_speech_pool(speech_files, manifest_csv=None):
     speech_files: Liste von Dateipfaden.
     Rueckgabe: dict split -> Liste von {"file":, "speaker_id":}
     """
-    transcript_by_file = {}
+    manifest_by_file = {}
     if manifest_csv is not None and Path(manifest_csv).exists():
         with open(manifest_csv, encoding="utf-8") as f:
             reader = csv.DictReader(f)
             for row in reader:
-                transcript_by_file[row["file"]] = row.get("text")
+                manifest_by_file[row["file"]] = row
  
     pool = {"train": [], "val": [], "test": []}
     for f in speech_files:
         spk = extract_speaker_id(f)
         split = assign_split(f"speaker_{spk}")
+        row = manifest_by_file.get(f, {})
+        duration_s = float(row["duration_s"]) if row.get("duration_s") else None
         pool[split].append({
             "file": f,
             "speaker_id": spk,
-            "text": transcript_by_file.get(f),  # None, falls kein Manifest/Eintrag
+            "duration_s": duration_s,         # None, falls kein Manifest/Eintrag
+            "text": row.get("text"),          # None, falls kein Manifest/Eintrag
         })
+    return pool
+
+
+def build_speech_pool_from_manifests(manifest_by_split):
+    """
+    Wie build_speech_pool(), aber fuer Korpora mit BEREITS OFFIZIELL
+    FESTGELEGTEM, sprecherdisjunktem Split (z.B. LibriSpeech
+    train-clean-100/dev-clean/test-clean). Der Split wird direkt aus der
+    Manifest-Zuordnung uebernommen statt per assign_split()-Hash neu
+    vergeben zu werden -- ein Resplit per Hash wuerde die Sprecher-
+    Disjunktheit zerstoeren und Leakage zwischen Train/Test riskieren.
+
+    manifest_by_split: dict split -> Pfad zu manifest.csv (Spalten: file,
+        speaker_id, duration_s, text -- wie von build_librispeech_manifest.py
+        erzeugt, je EIN Manifest pro offiziellem LibriSpeech-Split-Ordner).
+    Rueckgabe: dict split -> Liste von {"file", "speaker_id", "duration_s", "text"}.
+    """
+    pool = {"train": [], "val": [], "test": []}
+    for split, manifest_csv in manifest_by_split.items():
+        if manifest_csv is None or not Path(manifest_csv).exists():
+            continue
+        with open(manifest_csv, encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                pool[split].append({
+                    "file": row["file"],
+                    "speaker_id": row["speaker_id"],
+                    "duration_s": float(row["duration_s"]) if row.get("duration_s") else None,
+                    "text": row.get("text") or None,
+                })
     return pool
 
 
@@ -134,6 +166,37 @@ def resolve_category(file_path, corpus_name, sonyc_category_map=None):
         folder = Path(file_path).parent.name
         return DEMAND_FOLDER_TO_CATEGORY.get(folder, "unknown")
     return "unknown"
+
+
+# Komplett eigener Aufnahmeort, in der offiziellen Zuordnung ausschliesslich
+# "none"/"train" (nie "test") -- sauberer Val-Abzweig ohne das offizielle
+# Test-Set anzutasten. Siehe Docstring von resolve_idmt_split().
+IDMT_VAL_LOCATIONS = {"Fraunhofer-IDMT"}
+
+
+def resolve_idmt_split(location, official_split):
+    """
+    official_split: "train", "test" oder "none" (aus den IDMT-Metadaten).
+    "test" bleibt IMMER "test" -- das offizielle Benchmark-Set wird nie
+    angetastet, auch nicht bei Locations in IDMT_VAL_LOCATIONS (kommt bei
+    den aktuellen IDMT_VAL_LOCATIONS ohnehin nicht vor, siehe Tabelle).
+    "train" wird zu "val" umgewidmet, wenn die Location in
+    IDMT_VAL_LOCATIONS liegt, sonst bleibt es "train".
+    "none" (kein Fahrzeug-Event in dem Clip) liefert None -- wird von
+    load_idmt_entries() ueber die exclude-Spalte ohnehin verworfen, hier
+    nur zur Vollstaendigkeit/Klarheit beim Aufbau des Manifests.
+
+    ACHTUNG: Sessions sind NICHT durchgehend split-rein -- z.B. hat
+    Hohenwarte/2020-08-29 sowohl "test" als auch "train" in derselben
+    Session. Deshalb hier bewusst NICHT nach Session gehasht, sondern
+    die offizielle Zuordnung pro Zeile direkt uebernommen und nur bei
+    "train" zusaetzlich nach Location gefiltert.
+    """
+    if official_split == "test":
+        return "test"
+    if official_split == "train":
+        return "val" if location in IDMT_VAL_LOCATIONS else "train"
+    return None
 
 
 def load_idmt_entries(manifest_csv):
