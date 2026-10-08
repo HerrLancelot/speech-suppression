@@ -17,9 +17,34 @@ def rms(x, eps=1e-10):
     return np.sqrt(np.mean(x**2) + eps)
 
 
-def snr_scale_factor(speech_ref, background_ref, target_snr_db):
-    speech_rms = rms(speech_ref)
-    background_rms = rms(background_ref)
+def active_rms(x, fs, frame_ms=20, gate_db=-40.0, eps=1e-10):
+    """RMS nur ueber 'aktive' Frames: Frames, deren Leistung weniger als
+    |gate_db| dB unter dem lautesten Frame liegt. Stille/Pausen (Padding,
+    Luecken zwischen Gespraechs-Turns, leere Teile um einen kurzen Event-Clip)
+    zaehlen nicht mit. Dauerhafte Geraeusche (Beds) sind komplett 'aktiv',
+    dort entspricht das dem normalen RMS."""
+    x = np.asarray(x, dtype=np.float64)
+    n = max(int(fs * frame_ms / 1000), 1)
+    k = len(x) // n
+    if k == 0:
+        return rms(x)
+    power = (x[:k * n].reshape(k, n) ** 2).mean(axis=1)
+    peak = power.max()
+    if peak <= 0:
+        return rms(x)
+    gate = power > peak * 10 ** (gate_db / 10)
+    return np.sqrt(power[gate].mean() + eps)
+
+
+def snr_scale_factor(speech_ref, background_ref, target_snr_db, fs=None):
+    """fs gesetzt -> SNR ueber die AKTIVEN Anteile beider Signale (active_rms);
+    fs=None -> altes Verhalten (RMS ueber den ganzen Frame inkl. Stille)."""
+    if fs is None:
+        speech_rms = rms(speech_ref)
+        background_rms = rms(background_ref)
+    else:
+        speech_rms = active_rms(speech_ref, fs)
+        background_rms = active_rms(background_ref, fs)
     desired_background_rms = speech_rms / (10 ** (target_snr_db / 20))
     return desired_background_rms / background_rms
 

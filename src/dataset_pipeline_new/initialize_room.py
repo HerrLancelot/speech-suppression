@@ -52,8 +52,15 @@ def simulate(room, sound_sources, target_snr_db, ref_mic_idx=0, target_len=None)
     speech_multi = premix[speech_idx].sum(axis=0)        # (n_mics, n_samples)
     background_multi = premix[background_idx].sum(axis=0)
 
+    # Erst auf Zielleange kuerzen, dann den SNR bestimmen -- sonst zaehlen
+    # Anteile mit, die spaeter abgeschnitten werden (z.B. lange Conversation-Turns).
+    if target_len is not None:
+        speech_multi = speech_multi[:, :target_len]
+        background_multi = background_multi[:, :target_len]
+
+    fs = room.fs
     scale = audio_prep.snr_scale_factor(
-        speech_multi[ref_mic_idx], background_multi[ref_mic_idx], target_snr_db
+        speech_multi[ref_mic_idx], background_multi[ref_mic_idx], target_snr_db, fs=fs
     )
     background_multi = background_multi * scale
 
@@ -66,8 +73,9 @@ def simulate(room, sound_sources, target_snr_db, ref_mic_idx=0, target_len=None)
         speech_target = speech_target[:target_len]
         background_target = background_target[:target_len]
 
+    # gleiche (aktive-Anteile-)Definition wie beim Skalieren
     achieved_snr_db = 20 * np.log10(
-        audio_prep.rms(speech_target) / audio_prep.rms(background_target)
+        audio_prep.active_rms(speech_target, fs) / audio_prep.active_rms(background_target, fs)
     )
     peaks, exceeds_unit_range = audio_prep.peak_diagnostics(
         mixture, speech_target, background_target

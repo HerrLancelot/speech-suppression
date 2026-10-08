@@ -21,7 +21,8 @@ import audio_prep
 import initialize_room as ir
 import metadata
 from splitting import (build_speech_pool_from_manifests, build_background_pool,
-                       load_sonyc_category_map, load_idmt_entries)
+                       load_sonyc_category_map, load_idmt_entries,
+                       load_demand_entries)
 
 
 # ---------------------------------------------------------------------------
@@ -37,7 +38,7 @@ LIBRISPEECH_MANIFESTS = {
     "test":  "./manifest_test.csv",    # aus test-clean
 }
 SONYC_FILES = list(Path("./noise/sonyc").glob("*.wav"))                    
-DEMAND_FILES = list(Path("./noise/demand").glob("*/*.wav"))               
+DEMAND_MANIFEST = "./noise/demand_segments/demand_segments.csv"   # 10-s-Segmente + Split
 SONYC_ANNOTATIONS_CSV = "./noise/sonyc/annotations.csv"       
 SONYC_LABELMAP_XLSX = "./labelmap_sonyc_audioset.xlsx"             
 IDMT_MANIFEST = "./noise/idmt_manifest.csv"   # aus der IDMT-Vorbereitung (VAD + Split)
@@ -166,10 +167,15 @@ def build_pools():
             print(f"SCAD-taugliche Dateien (eindeutige Einzelkategorie): "
                   f"{len(scad_clean_map)}/{len(SONYC_FILES)}")
  
-    background_files_with_corpus = (
-        [(str(f), "sonyc") for f in SONYC_FILES]
-        + [(str(f), "demand") for f in DEMAND_FILES]
-    )
+    background_files_with_corpus = [(str(f), "sonyc") for f in SONYC_FILES]
+
+    demand_pool = None
+    if Path(DEMAND_MANIFEST).exists():
+        demand_pool = load_demand_entries(DEMAND_MANIFEST)
+        print("DEMAND-Segmente (nach Ausschluss):",
+              {s: len(v) for s, v in demand_pool.items()})
+    else:
+        print(f"WARNUNG: {DEMAND_MANIFEST} fehlt -> DEMAND wird NICHT verwendet.")
     idmt_pool = None
     if Path(IDMT_MANIFEST).exists():
         idmt_pool = load_idmt_entries(IDMT_MANIFEST)
@@ -177,7 +183,7 @@ def build_pools():
               {s: len(v) for s, v in idmt_pool.items()})
     background_pool = build_background_pool(
         background_files_with_corpus, sonyc_category_map, scad_clean_map,
-        idmt_pool=idmt_pool,
+        idmt_pool=idmt_pool, demand_pool=demand_pool,
     )
  
     for split in ("train", "val", "test"):

@@ -174,31 +174,34 @@ def resolve_category(file_path, corpus_name, sonyc_category_map=None):
 IDMT_VAL_LOCATIONS = {"Fraunhofer-IDMT"}
 
 
-def resolve_idmt_split(location, official_split):
+def resolve_idmt_split(location, official_split, location_default=None):
     """
-    official_split: "train", "test" oder "none" (aus den IDMT-Metadaten).
-    "test" bleibt IMMER "test" -- das offizielle Benchmark-Set wird nie
-    angetastet, auch nicht bei Locations in IDMT_VAL_LOCATIONS (kommt bei
-    den aktuellen IDMT_VAL_LOCATIONS ohnehin nicht vor, siehe Tabelle).
-    "train" wird zu "val" umgewidmet, wenn die Location in
-    IDMT_VAL_LOCATIONS liegt, sonst bleibt es "train".
-    "none" (kein Fahrzeug-Event in dem Clip) liefert None -- wird von
-    load_idmt_entries() ueber die exclude-Spalte ohnehin verworfen, hier
-    nur zur Vollstaendigkeit/Klarheit beim Aufbau des Manifests.
-
+    official_split: "train", "test" oder "none" (nicht in den offiziellen
+    Listen, vermutlich v.a. die -BG.wav-Clips).
+    - "test" bleibt IMMER "test": das offizielle Benchmark-Set wird nie
+      angetastet.
+    - Alles andere an einer Location in IDMT_VAL_LOCATIONS wird "val"
+      (ganzer Ort, inkl. "none"-Clips -> keine Leakage ueber Hintergrund).
+    - "train" bleibt sonst "train".
+    - "none" erhaelt location_default (Mehrheits-Split der offiziell
+      gelabelten Clips dieses Ortes, siehe build_idmt_manifest.py), damit
+      BG-Clips im selben Split landen wie die Events ihres Ortes.
+      Ist location_default None, liefert die Funktion None (-> verwerfen).
+ 
     ACHTUNG: Sessions sind NICHT durchgehend split-rein -- z.B. hat
     Hohenwarte/2020-08-29 sowohl "test" als auch "train" in derselben
-    Session. Deshalb hier bewusst NICHT nach Session gehasht, sondern
-    die offizielle Zuordnung pro Zeile direkt uebernommen und nur bei
-    "train" zusaetzlich nach Location gefiltert.
+    Session. Deshalb wird nicht nach Session gehasht, sondern die
+    offizielle Zuordnung pro Zeile uebernommen.
     """
     if official_split == "test":
         return "test"
+    if location in IDMT_VAL_LOCATIONS:
+        return "val"
     if official_split == "train":
-        return "val" if location in IDMT_VAL_LOCATIONS else "train"
-    return None
-
-
+        return "train"
+    return location_default
+ 
+ 
 def load_idmt_entries(manifest_csv):
     """
     Liest idmt_manifest.csv (Spalten: path, split, kind, exclude) und liefert
@@ -223,12 +226,50 @@ def load_idmt_entries(manifest_csv):
     return pool
 
 
+def load_demand_entries(manifest_csv):
+    """
+    Liest demand_segments.csv (Spalten: file, category, channel, seg_idx,
+    start_s, split [, exclude]) -- erzeugt beim Zerteilen der DEMAND-
+    Aufnahmen in 10-s-Segmente. Die Segment-WAVs liegen im selben Ordner wie
+    das Manifest.
+
+    Der Split kommt AUS DEM MANIFEST (zusammenhaengende Zeitbloecke pro
+    Kategorie), nicht aus assign_split(): ein Hash ueber den Dateinamen
+    wuerde benachbarte Segmente derselben Aufnahme ueber Train/Val/Test
+    verteilen.
+    Zeilen mit exclude=True (VAD-Treffer) und Zeilen, deren Datei nicht
+    mehr existiert (manuell geloescht), werden verworfen.
+    """
+    seg_dir = Path(manifest_csv).parent
+    pool = {"train": [], "val": [], "test": []}
+    n_missing = 0
+    with open(manifest_csv, encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            if str(row.get("exclude", "False")).lower() in ("true", "1"):
+                continue
+            path = seg_dir / row["file"]
+            if not path.exists():
+                n_missing += 1
+                continue
+            pool[row["split"]].append({
+                "file": str(path),
+                "corpus": "demand",
+                "category": DEMAND_FOLDER_TO_CATEGORY.get(row["category"], "unknown"),
+                "scad_clean_label": None,
+                "clip_type": "bed",
+            })
+    if n_missing:
+        print(f"[demand] {n_missing} Manifest-Zeilen ohne Datei uebersprungen")
+    return pool
+
+
 def build_background_pool(background_files_with_corpus, sonyc_category_map=None,
-                           scad_clean_map=None, idmt_pool=None):
+                           scad_clean_map=None, idmt_pool=None, demand_pool=None):
     """
     Rueckgabe: dict split -> Liste von
         {"file":, "corpus":, "category":, "scad_clean_label":, "clip_type":}
-    idmt_pool: Ergebnis von load_idmt_entries() (fester Split aus dem Manifest).
+    idmt_pool / demand_pool: Ergebnisse von load_idmt_entries() bzw.
+    load_demand_entries() (fester Split aus dem jeweiligen Manifest).
     """
     pool = {"train": [], "val": [], "test": []}
     for f, corpus in background_files_with_corpus:
@@ -242,9 +283,10 @@ def build_background_pool(background_files_with_corpus, sonyc_category_map=None,
             "scad_clean_label": scad_label,
             "clip_type": "bed",
         })
-    if idmt_pool is not None:
-        for split in pool:
-            pool[split].extend(idmt_pool[split])
+    for extra in (idmt_pool, demand_pool):
+        if extra is not None:
+            for split in pool:
+                pool[split].extend(extra[split])
     return pool
 
 
