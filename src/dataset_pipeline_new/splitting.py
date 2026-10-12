@@ -304,12 +304,12 @@ CATEGORY_DIST_RANGES = {
     "Jackhammer": (3.0, 15.0),
     "Chainsaw": (3.0, 15.0),
     "Vehicle horn, car horn, honking": (5.0, 20.0),
-    "Siren": (10.0, 30.0),
+    "Siren": (10.0, 20.0),
     "Music": (1.0, 15.0),
     "Dog": (1.0, 10.0),
     # IDMT-Traffic (Strassenaufnahmen)
-    "road_vehicle": (5.0, 20.0),
-    "road_bg": (5.0, 20.0),
+    "road_vehicle": (3.0, 20.0),
+    "road_bg": (3.0, 20.0),
     # generischer Default
     "unknown": (1.0, 8.0),
 }

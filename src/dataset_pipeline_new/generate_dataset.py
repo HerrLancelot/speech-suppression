@@ -9,6 +9,7 @@ Passe den KONFIGURATIONS-Block unten an deine tatsaechlichen Pfade an,
 dann einfach:  python generate_dataset.py
 """
 
+import hashlib
 import time
 from pathlib import Path
 from functools import lru_cache
@@ -21,8 +22,7 @@ import audio_prep
 import initialize_room as ir
 import metadata
 from splitting import (build_speech_pool_from_manifests, build_background_pool,
-                       load_sonyc_category_map, load_idmt_entries,
-                       load_demand_entries)
+                       load_sonyc_category_map, load_idmt_entries, load_demand_entries)
 
 
 # ---------------------------------------------------------------------------
@@ -37,12 +37,11 @@ LIBRISPEECH_MANIFESTS = {
     "val":   "./manifest_val.csv",     # aus dev-clean
     "test":  "./manifest_test.csv",    # aus test-clean
 }
-SONYC_FILES = list(Path("./noise/sonyc").glob("*.wav"))                    
-DEMAND_MANIFEST = "./noise/demand_segments/demand_segments.csv"   # 10-s-Segmente + Split
-SONYC_ANNOTATIONS_CSV = "./noise/sonyc/annotations.csv"       
-SONYC_LABELMAP_XLSX = "./labelmap_sonyc_audioset.xlsx"             
-IDMT_MANIFEST = "./noise/idmt_manifest.csv"   # aus der IDMT-Vorbereitung (VAD + Split)
-
+SONYC_FILES = list(Path("./data/noise/sonyc").glob("*.wav"))                    
+DEMAND_MANIFEST = "./data/noise/demand_segments/demand_segments.csv"   # 10-s-Segmente + Split            
+SONYC_ANNOTATIONS_CSV = "./data/noise/sonyc/annotations.csv"       
+SONYC_LABELMAP_XLSX = "./data/noise/sonyc/labelmap_sonyc_audioset.xlsx"             
+IDMT_MANIFEST = "./data/noise/idmt_traffic/IDMT_Traffic/annotation/idmt_manifest.csv"   # aus der IDMT-Vorbereitung (VAD + Split)
 TARGET_SR = 16000
 TARGET_LEN_SEC = 10.0
 TARGET_LEN = int(TARGET_LEN_SEC * TARGET_SR)
@@ -86,6 +85,14 @@ MIC_LOCS_TEMPLATE = np.c_[
     [-0.033, -0.033, MIC_HEIGHT],
 ]
 
+
+
+def sample_seed(base_seed, sample_id):
+    """Deterministischer Seed pro Sample, stabil ueber Prozessstarts und
+    Rechner hinweg (Pythons hash() ist pro Start randomisiert). Unabhaengig
+    von der Reihenfolge, daher auch bei paralleler Generierung reproduzierbar."""
+    digest = hashlib.sha256(f"{base_seed}:{sample_id}".encode()).digest()
+    return int.from_bytes(digest[:8], "big") >> 1   # 63 Bit, passt in int64
 
 
 # AUDIO-LADEN MIT CACHE (vermeidet wiederholtes Disk-I/O fuer dieselbe Datei)
@@ -168,7 +175,7 @@ def build_pools():
                   f"{len(scad_clean_map)}/{len(SONYC_FILES)}")
  
     background_files_with_corpus = [(str(f), "sonyc") for f in SONYC_FILES]
-
+    
     demand_pool = None
     if Path(DEMAND_MANIFEST).exists():
         demand_pool = load_demand_entries(DEMAND_MANIFEST)
@@ -215,7 +222,8 @@ def generate_split(split, n_samples, speech_entries, conversation_entries,
 
     for i in range(n_samples):
         sample_id = f"{split}_{i:06d}"
-        rng = np.random.default_rng(base_seed + hash(sample_id) % (2**31))
+        seed = sample_seed(base_seed, sample_id)
+        rng = np.random.default_rng(seed)
 
         # 2 Sprecher/Positionen, je 1 Turn (nicht mehr -- siehe Poolgroessen-Check oben)
         is_conversation = len(conversation_entries) >= 2 and rng.random() < CONVERSATION_PROB
@@ -288,7 +296,7 @@ def generate_split(split, n_samples, speech_entries, conversation_entries,
             sources=sources,
             output_paths=output_paths,
             corpus_batch=CORPUS_BATCH,
-            seed=int(base_seed + hash(sample_id) % (2**31)),
+            seed=seed,
         )
 
         if (i + 1) % 100 == 0:
