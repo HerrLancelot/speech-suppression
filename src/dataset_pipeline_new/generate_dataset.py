@@ -22,7 +22,8 @@ import audio_prep
 import initialize_room as ir
 import metadata
 from splitting import (build_speech_pool_from_manifests, build_background_pool,
-                       load_sonyc_category_map, load_idmt_entries, load_demand_entries)
+                       load_sonyc_category_map, load_sonyc_split_map,
+                       load_idmt_entries, load_demand_entries, CATEGORY_HEIGHT_RANGES)
 
 
 # ---------------------------------------------------------------------------
@@ -65,7 +66,7 @@ EVENT_FADE_SEC = 0.03
 
 # Gewichte, mit denen Hintergrundquellen pro Korpus gezogen werden
 # (sonst dominiert der Korpus mit den meisten Dateien).
-CORPUS_WEIGHTS = {"sonyc": 1.0, "demand": 1.0, "idmt": 1.0}
+CORPUS_WEIGHTS = {"sonyc": 1.0, "idmt": 0.6, "demand": 0.25}
 
 CONVERSATION_PROB = 0.3          # Anteil Szenen mit 2 Sprechern/Positionen
 N_CONVERSATION_POSITIONS = 2     # fest: 2 Sprecher, je 1 Turn (kein Bereich mehr noetig)
@@ -75,6 +76,15 @@ N_SAMPLES = {"train": 2000, "val": 300, "test": 300}
 CORPUS_BATCH = "v2_librispeech_sonyc_demand_idmt"
 GLOBAL_SEED = 42
 OUT_DIR = "dataset_out"
+
+
+# Alle Quellen muessen im Raum liegen (0 < z < Raumhoehe), sonst bricht
+# pyroomacoustics mitten im Lauf ab.
+_max_h = max([SOURCE_HEIGHT] + [hi for _, hi in CATEGORY_HEIGHT_RANGES.values()])
+assert _max_h < ROOM_DIM[2], (
+    f"Hoechste Quellhoehe {_max_h} m >= Raumhoehe {ROOM_DIM[2]} m -- "
+    f"ROOM_DIM[2] erhoehen oder CATEGORY_HEIGHT_RANGES verkleinern."
+)
 
 
 # MIKROFON-GEOMETRIE (ReSpeaker XVF3800)
@@ -156,12 +166,15 @@ def build_pools():
     conversation_pool = build_conversation_pool(speech_pool)
  
     sonyc_category_map = None
+    sonyc_split_map = None
     scad_clean_map = None
     if Path(SONYC_ANNOTATIONS_CSV).exists():
         # Breite Kategorie fuers Training -- schliesst Stimme-Dateien aus
         # (Bugfix, siehe splitting.load_sonyc_category_map), behaelt aber
         # "mixed"/"unknown" statt sie zu verwerfen -> maximale Pool-Groesse.
         sonyc_category_map = load_sonyc_category_map(SONYC_ANNOTATIONS_CSV)
+        # Offizieller SONYC-UST-Split (train / validate -> val / test) statt Hash
+        sonyc_split_map = load_sonyc_split_map(SONYC_ANNOTATIONS_CSV)
  
         # ZUSAETZLICH, nicht stattdessen: strenge Einzel-Kategorie nur fuer
         # die spaetere SCAD-Evaluationsteilmenge (siehe scad_clean_label
@@ -190,7 +203,7 @@ def build_pools():
               {s: len(v) for s, v in idmt_pool.items()})
     background_pool = build_background_pool(
         background_files_with_corpus, sonyc_category_map, scad_clean_map,
-        idmt_pool=idmt_pool, demand_pool=demand_pool,
+        idmt_pool=idmt_pool, demand_pool=demand_pool, sonyc_split_map=sonyc_split_map,
     )
  
     for split in ("train", "val", "test"):
