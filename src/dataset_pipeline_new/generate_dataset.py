@@ -9,7 +9,9 @@ Passe den KONFIGURATIONS-Block unten an deine tatsaechlichen Pfade an,
 dann einfach:  python generate_dataset.py
 """
 
+import argparse
 import hashlib
+import shutil
 import time
 from pathlib import Path
 from functools import lru_cache
@@ -73,6 +75,27 @@ N_CONVERSATION_POSITIONS = 2     # fest: 2 Sprecher, je 1 Turn (kein Bereich meh
 SHORT_UTT_MAX_S = 4.0            # Pool-Filter fuer Conversation-Turns (manifest duration_s)
 
 N_SAMPLES = {"train": 2000, "val": 300, "test": 300}
+
+# Faktorielles Design fuer Val/Test: jede Bedingung kommt gleich oft vor
+# (Sample i bekommt Bedingung i % 4), statt per Zufall mit Wahrscheinlichkeiten.
+# n_bg ist (min, max_exklusiv) wie N_BG_SOURCES_RANGE.
+BALANCED_CONDITIONS = [
+    {"conversation": False, "n_bg": (1, 2)},   # 1 Sprecher, 1 Hintergrundquelle
+    {"conversation": False, "n_bg": (2, 4)},   # 1 Sprecher, 2-3 Hintergrundquellen
+    {"conversation": True,  "n_bg": (1, 2)},   # Gespraech,  1 Hintergrundquelle
+    {"conversation": True,  "n_bg": (2, 4)},   # Gespraech,  2-3 Hintergrundquellen
+]
+
+# Parameter PRO SPLIT. Was hier nicht steht, kommt aus den globalen Werten oben
+# (SNR_RANGE_DB, N_BG_SOURCES_RANGE, CONVERSATION_PROB, CORPUS_WEIGHTS).
+# Moegliche Keys: snr_range_db, n_bg_sources_range, conversation_prob,
+# corpus_weights, conditions (Liste wie BALANCED_CONDITIONS; hat Vorrang vor
+# conversation_prob und n_bg_sources_range).
+SPLIT_OVERRIDES = {
+    "train": {},                                   # natuerlicher Mix
+    "val":   {"conditions": BALANCED_CONDITIONS},
+    "test":  {"conditions": BALANCED_CONDITIONS},
+}
 CORPUS_BATCH = "v2_librispeech_sonyc_demand_idmt"
 GLOBAL_SEED = 42
 OUT_DIR = "dataset_out"
@@ -134,13 +157,15 @@ def load_background_entry(entry, rng):
     return {**entry, "signal": prepped, "onset_s": 0.0}
 
 
-def sample_background_indices(by_corpus, n, rng):
-    """Zieht n verschiedene Hintergrund-Indizes, Korpus gewichtet (CORPUS_WEIGHTS),
-    innerhalb des Korpus gleichverteilt. by_corpus: dict corpus -> Liste von Indizes."""
-    corpora = [c for c in by_corpus if CORPUS_WEIGHTS.get(c, 0) > 0]
+def sample_background_indices(by_corpus, n, rng, weights=None):
+    """Zieht n verschiedene Hintergrund-Indizes, Korpus gewichtet (weights bzw.
+    CORPUS_WEIGHTS), innerhalb des Korpus gleichverteilt.
+    by_corpus: dict corpus -> Liste von Indizes."""
+    weights = CORPUS_WEIGHTS if weights is None else weights
+    corpora = [c for c in by_corpus if weights.get(c, 0) > 0]
     available = sum(len(by_corpus[c]) for c in corpora)
     n = min(n, available)
-    w = np.array([CORPUS_WEIGHTS[c] for c in corpora], dtype=float)
+    w = np.array([weights[c] for c in corpora], dtype=float)
     w /= w.sum()
     chosen = []
     while len(chosen) < n:
@@ -217,8 +242,22 @@ def build_pools():
 
 
 # 5) GENERIERUNGS-LOOP FUER EINEN SPLIT
+def split_config(split):
+    """Globale Defaults + SPLIT_OVERRIDES[split] (inkl. CLI-Overrides, die in
+    SPLIT_OVERRIDES eingetragen wurden)."""
+    cfg = {
+        "snr_range_db": SNR_RANGE_DB,
+        "n_bg_sources_range": N_BG_SOURCES_RANGE,
+        "conversation_prob": CONVERSATION_PROB,
+        "corpus_weights": CORPUS_WEIGHTS,
+        "conditions": None,
+    }
+    cfg.update(SPLIT_OVERRIDES.get(split, {}))
+    return cfg
+
+
 def generate_split(split, n_samples, speech_entries, conversation_entries,
-                    background_entries, base_seed):
+                    background_entries, base_seed, overwrite=False):
     if len(speech_entries) == 0 or len(background_entries) == 0:
         print(f"[{split}] uebersprungen -- Pool leer (Sprache oder Hintergrund).")
         return
@@ -226,7 +265,27 @@ def generate_split(split, n_samples, speech_entries, conversation_entries,
         print(f"[{split}] Warnung: Conversation-Pool hat nur {len(conversation_entries)} "
               f"Utterance(n) <= {SHORT_UTT_MAX_S}s -- Conversation-Szenen werden uebersprungen.")
 
+    cfg = split_config(split)
+    shown = {k: v for k, v in cfg.items() if k != "conditions"}
+    if cfg["conditions"]:                       # feste Bedingungen haben Vorrang vor diesen beiden
+        shown.pop("conversation_prob"); shown.pop("n_bg_sources_range")
+    print(f"[{split}] Parameter: {shown}, "
+          f"Bedingungen: {len(cfg['conditions']) if cfg['conditions'] else 'zufaellig (Wahrscheinlichkeiten)'}")
+    if cfg["conditions"] and any(c["conversation"] for c in cfg["conditions"]) \
+            and len(conversation_entries) < 2:
+        print(f"[{split}] Warnung: Gespraechs-Bedingungen gewaehlt, aber Conversation-Pool "
+              f"zu klein -> diese Samples werden Einzelsprecher-Szenen.")
+
     out_audio_dir = Path(OUT_DIR) / split
+    meta_path = Path(OUT_DIR) / f"{split}_metadata.jsonl"
+    # save_metadata() HAENGT an. Ohne diese Pruefung entstuenden bei einem
+    # erneuten Lauf doppelte Metadaten-Zeilen.
+    if meta_path.exists() or out_audio_dir.exists():
+        if not overwrite:
+            raise SystemExit(f"[{split}] {meta_path} bzw. {out_audio_dir} existiert schon. "
+                             f"Mit --overwrite wird dieser Split geloescht und neu erzeugt.")
+        meta_path.unlink(missing_ok=True)
+        shutil.rmtree(out_audio_dir, ignore_errors=True)
     n_clipped = 0
 
     by_corpus = {}
@@ -238,8 +297,15 @@ def generate_split(split, n_samples, speech_entries, conversation_entries,
         seed = sample_seed(base_seed, sample_id)
         rng = np.random.default_rng(seed)
 
+        # Bedingung dieses Samples: festes Design (Sample i -> Bedingung i % n),
+        # sonst zufaellig ueber conversation_prob / n_bg_sources_range
+        cond = cfg["conditions"][i % len(cfg["conditions"])] if cfg["conditions"] else {}
+        bg_range = cond.get("n_bg", cfg["n_bg_sources_range"])
+
         # 2 Sprecher/Positionen, je 1 Turn (nicht mehr -- siehe Poolgroessen-Check oben)
-        is_conversation = len(conversation_entries) >= 2 and rng.random() < CONVERSATION_PROB
+        want_conv = cond["conversation"] if "conversation" in cond \
+            else (rng.random() < cfg["conversation_prob"])
+        is_conversation = len(conversation_entries) >= 2 and bool(want_conv)
 
         if is_conversation:
             turn_idx = rng.choice(len(conversation_entries), size=2, replace=False)
@@ -254,8 +320,9 @@ def generate_split(split, n_samples, speech_entries, conversation_entries,
             speech_entries_for_scene = None
 
         # Kandidaten fuer Hintergrund vorbereiten (Signal wird erst hier geladen)
-        n_candidates = min(len(background_entries), max(N_BG_SOURCES_RANGE) + 2)
-        candidate_idx = sample_background_indices(by_corpus, n_candidates, rng)
+        n_candidates = min(len(background_entries), max(bg_range) + 2)
+        candidate_idx = sample_background_indices(by_corpus, n_candidates, rng,
+                                                  weights=cfg["corpus_weights"])
         bg_candidates = [load_background_entry(background_entries[j], rng) for j in candidate_idx]
 
         sources = ir.generate_scene(
@@ -263,7 +330,7 @@ def generate_split(split, n_samples, speech_entries, conversation_entries,
             speech_entries=speech_entries_for_scene,
             background_entries=bg_candidates,
             speech_dist_range=SPEECH_DIST_RANGE,
-            n_bg_sources_range=N_BG_SOURCES_RANGE,
+            n_bg_sources_range=bg_range,
             mic_height=MIC_HEIGHT,
             source_height=SOURCE_HEIGHT,
             rng=rng,
@@ -282,7 +349,7 @@ def generate_split(split, n_samples, speech_entries, conversation_entries,
             floor_material=FLOOR_MATERIAL,
         )
 
-        target_snr_db = rng.uniform(*SNR_RANGE_DB)
+        target_snr_db = rng.uniform(*cfg["snr_range_db"])
         mixture, speech_target, background_target, achieved_snr_db, peaks, exceeds = ir.simulate(
             room, sources, target_snr_db=target_snr_db, ref_mic_idx=0, target_len=TARGET_LEN
         )
@@ -319,18 +386,49 @@ def generate_split(split, n_samples, speech_entries, conversation_entries,
     print(f"[{split}] fertig: {n_samples} Samples, {n_clipped} davon mit Peak > 1.0")
 
 
-def main():
+def main(argv=None):
+    global OUT_DIR
+    ap = argparse.ArgumentParser(description="Synthetischen Datensatz erzeugen "
+                                 "(alle Splits oder nur ausgewaehlte).")
+    ap.add_argument("--splits", nargs="+", default=["train", "val", "test"],
+                    choices=["train", "val", "test"], help="nur diese Splits erzeugen")
+    ap.add_argument("--out-dir", default=None, help=f"Ausgabeordner (Standard: {OUT_DIR})")
+    ap.add_argument("--n-samples", type=int, default=None,
+                    help="Anzahl Samples fuer die gewaehlten Splits")
+    ap.add_argument("--conversation-prob", type=float, default=None,
+                    help="Anteil Gespraechsszenen (ersetzt feste Bedingungen)")
+    ap.add_argument("--n-bg", nargs=2, type=int, metavar=("MIN", "MAX_EXKL"), default=None,
+                    help="Anzahl Hintergrundquellen, z.B. '1 2' = immer genau 1, "
+                         "'2 4' = 2 oder 3 (ersetzt feste Bedingungen)")
+    ap.add_argument("--no-conditions", action="store_true",
+                    help="feste Bedingungen (BALANCED_CONDITIONS) ausschalten, zufaellig mischen")
+    ap.add_argument("--overwrite", action="store_true",
+                    help="vorhandene Ausgabe der gewaehlten Splits loeschen und neu erzeugen")
+    args = ap.parse_args(argv)
+
+    if args.out_dir:
+        OUT_DIR = args.out_dir
+    for split in args.splits:
+        ov = SPLIT_OVERRIDES.setdefault(split, {})
+        if args.conversation_prob is not None:
+            ov["conversation_prob"] = args.conversation_prob
+        if args.n_bg is not None:
+            ov["n_bg_sources_range"] = tuple(args.n_bg)
+        if args.no_conditions or args.conversation_prob is not None or args.n_bg is not None:
+            ov["conditions"] = None
+
     speech_pool, conversation_pool, background_pool = build_pools()
 
-    for split in ("train", "val", "test"):
+    for split in args.splits:
         t0 = time.time()
         generate_split(
             split=split,
-            n_samples=N_SAMPLES[split],
+            n_samples=args.n_samples or N_SAMPLES[split],
             speech_entries=speech_pool[split],
             conversation_entries=conversation_pool[split],
             background_entries=background_pool[split],
             base_seed=GLOBAL_SEED,
+            overwrite=args.overwrite,
         )
         print(f"[{split}] Dauer: {time.time() - t0:.1f}s")
 
