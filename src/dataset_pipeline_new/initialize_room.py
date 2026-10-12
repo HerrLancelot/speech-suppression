@@ -6,7 +6,7 @@ import numpy as np
 import pyroomacoustics as pra
 
 import audio_prep
-from splitting import CATEGORY_DIST_RANGES
+from splitting import CATEGORY_DIST_RANGES, CATEGORY_HEIGHT_RANGES
 
 
 def initialize_room(room_dim, fs, sound_sources, mic_locations, floor_material):
@@ -185,10 +185,13 @@ def generate_scene(speech_entry=None, speech_entries=None, background_entries=No
     for idx in chosen_indices:
         entry = background_entries[idx]
         dist_range = CATEGORY_DIST_RANGES.get(entry.get("category"), default_bg_dist_range)
+        # Hoehe je Kategorie; ohne Eintrag feste source_height (uniform(a, a) == a)
+        height_range = CATEGORY_HEIGHT_RANGES.get(entry.get("category"),
+                                                  (source_height, source_height))
         pos, r, theta = _polar_to_pos(
             r=rng.uniform(*dist_range),
             theta=rng.uniform(0, 2 * np.pi),
-            height=source_height,
+            height=rng.uniform(*height_range),
         )
         sources.append({
             "pos": pos,

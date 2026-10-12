@@ -188,6 +188,43 @@ def resolve_category(file_path, corpus_name, sonyc_category_map=None):
         return DEMAND_FOLDER_TO_CATEGORY.get(folder, "unknown")
     return "unknown"
 
+def load_demand_entries(manifest_csv):
+    """
+    Liest demand_segments.csv (Spalten: file, category, channel, seg_idx,
+    start_s, split [, exclude]) -- erzeugt beim Zerteilen der DEMAND-
+    Aufnahmen in 10-s-Segmente. Die Segment-WAVs liegen im selben Ordner wie
+    das Manifest.
+ 
+    Der Split kommt AUS DEM MANIFEST (zusammenhaengende Zeitbloecke pro
+    Kategorie), nicht aus assign_split(): ein Hash ueber den Dateinamen
+    wuerde benachbarte Segmente derselben Aufnahme ueber Train/Val/Test
+    verteilen.
+    Zeilen mit exclude=True (VAD-Treffer) und Zeilen, deren Datei nicht
+    mehr existiert (manuell geloescht), werden verworfen.
+    """
+    seg_dir = Path(manifest_csv).parent
+    pool = {"train": [], "val": [], "test": []}
+    n_missing = 0
+    with open(manifest_csv, encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            if str(row.get("exclude", "False")).lower() in ("true", "1"):
+                continue
+            path = seg_dir / row["file"]
+            if not path.exists():
+                n_missing += 1
+                continue
+            pool[row["split"]].append({
+                "file": str(path),
+                "corpus": "demand",
+                "category": DEMAND_FOLDER_TO_CATEGORY.get(row["category"], "unknown"),
+                "scad_clean_label": None,
+                "clip_type": "bed",
+            })
+    if n_missing:
+        print(f"[demand] {n_missing} Manifest-Zeilen ohne Datei uebersprungen")
+    return pool
+ 
+
 
 # Komplett eigener Aufnahmeort, in der offiziellen Zuordnung ausschliesslich
 # "none"/"train" (nie "test") -- sauberer Val-Abzweig ohne das offizielle

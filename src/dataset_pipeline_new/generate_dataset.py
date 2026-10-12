@@ -40,7 +40,7 @@ LIBRISPEECH_MANIFESTS = {
     "val":   "./manifest_val.csv",     # aus dev-clean
     "test":  "./manifest_test.csv",    # aus test-clean
 }
-SONYC_FILES = list(Path("./data/noise/sonyc").glob("*.wav"))                    
+SONYC_FILES = sorted(Path("./data/noise/sonyc").glob("*.wav"))                    
 DEMAND_MANIFEST = "./data/noise/demand_segments/demand_segments.csv"   # 10-s-Segmente + Split            
 SONYC_ANNOTATIONS_CSV = "./data/noise/sonyc/annotations.csv"       
 SONYC_LABELMAP_XLSX = "./data/noise/sonyc/labelmap_sonyc_audioset.xlsx"             
@@ -180,7 +180,7 @@ def build_conversation_pool(speech_pool):
     """Teilmenge des Speech-Pools mit Utterances <= SHORT_UTT_MAX_S, damit
     2 Turns + Gap sicher in TARGET_LEN passen (siehe manifest's duration_s)."""
     return {
-        split: [e for e in entries if e.get("duration_s", 999) <= SHORT_UTT_MAX_S]
+        split: [e for e in entries if (e.get("duration_s") or 999) <= SHORT_UTT_MAX_S]
         for split, entries in speech_pool.items()
     }
 
@@ -211,6 +211,9 @@ def build_pools():
             )
             print(f"SCAD-taugliche Dateien (eindeutige Einzelkategorie): "
                   f"{len(scad_clean_map)}/{len(SONYC_FILES)}")
+    else:
+        print(f"WARNUNG: {SONYC_ANNOTATIONS_CSV} fehlt -> SONYC OHNE Stimme-Ausschluss "
+              f"und OHNE offiziellen Split (Hash-Fallback)!")
  
     background_files_with_corpus = [(str(f), "sonyc") for f in SONYC_FILES]
     
@@ -386,6 +389,33 @@ def generate_split(split, n_samples, speech_entries, conversation_entries,
     print(f"[{split}] fertig: {n_samples} Samples, {n_clipped} davon mit Peak > 1.0")
 
 
+def write_config_snapshot(args, speech_pool, conversation_pool, background_pool, n_by_split):
+    """Haelt die Einstellungen dieses Laufs fest (OUT_DIR/dataset_config_<splits>.json),
+    damit spaeter nachvollziehbar bleibt, womit ein Datensatz erzeugt wurde."""
+    import json
+    snap = {
+        "cli_args": vars(args), "corpus_batch": CORPUS_BATCH, "global_seed": GLOBAL_SEED,
+        "fs": TARGET_SR, "target_len_sec": TARGET_LEN_SEC, "room_dim": ROOM_DIM,
+        "floor_absorption": metadata._to_jsonable(FLOOR_MATERIAL.energy_absorption),
+        "mic_locations_template": MIC_LOCS_TEMPLATE.tolist(), "ref_mic_idx": 0,
+        "mic_height": MIC_HEIGHT, "source_height": SOURCE_HEIGHT,
+        "speech_dist_range": SPEECH_DIST_RANGE, "default_bg_dist_range": DEFAULT_BG_DIST_RANGE,
+        "bg_ref_rms": BG_REF_RMS, "event_fade_sec": EVENT_FADE_SEC,
+        "n_conversation_positions": N_CONVERSATION_POSITIONS, "short_utt_max_s": SHORT_UTT_MAX_S,
+        "sources": {"librispeech_manifests": LIBRISPEECH_MANIFESTS, "idmt_manifest": IDMT_MANIFEST,
+                    "demand_manifest": DEMAND_MANIFEST, "sonyc_annotations": SONYC_ANNOTATIONS_CSV},
+        "n_samples": n_by_split,
+        "split_config": {s: split_config(s) for s in n_by_split},
+        "pool_sizes": {s: {"speech": len(speech_pool[s]), "conversation": len(conversation_pool[s]),
+                           "background": len(background_pool[s])} for s in n_by_split},
+    }
+    Path(OUT_DIR).mkdir(parents=True, exist_ok=True)
+    path = Path(OUT_DIR) / f"dataset_config_{'_'.join(n_by_split)}.json"
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(metadata._to_jsonable(snap), f, indent=2, ensure_ascii=False)
+    print(f"Konfiguration gespeichert: {path}")
+
+
 def main(argv=None):
     global OUT_DIR
     ap = argparse.ArgumentParser(description="Synthetischen Datensatz erzeugen "
@@ -418,6 +448,8 @@ def main(argv=None):
             ov["conditions"] = None
 
     speech_pool, conversation_pool, background_pool = build_pools()
+    write_config_snapshot(args, speech_pool, conversation_pool, background_pool,
+                          {s: (args.n_samples or N_SAMPLES[s]) for s in args.splits})
 
     for split in args.splits:
         t0 = time.time()
