@@ -57,7 +57,11 @@ N_BG_SOURCES_RANGE = (1, 4)          # exklusive obere Grenze (rng.integers)
 MIC_HEIGHT = 1.2
 SOURCE_HEIGHT = 1.6
 ROOM_DIM = [50, 50, 4]               # gross genug fuer den groessten geplanten bg-Abstand
-FLOOR_MATERIAL = pra.Material("rough_concrete")  # literaturbasiert waehlen/anpassen
+FLOOR_MATERIALS = {
+                "concrete": pra.Material("rough_concrete"),
+                  # Quelle: Ten questions concerning computational urban acoustics, Maarten Hornikx 2016
+                "grass": pra.Material(energy_absorption={'coeffs':[0.2, 0.27, 0.38, 0.5, 0.6, 0.63], 'center_freqs': [125, 250, 500, 1000, 2000, 4000]}),
+                "asphalt": pra.Material('linoleum_on_concrete') }  # literaturbasiert waehlen/anpassen
 
 # Ziel-RMS je Hintergrundquelle VOR der Simulation (None = Rohpegel behalten).
 # Sonst bestimmt die Rohlautstaerke der Datei (Datensatz-abhaengig), welche
@@ -344,12 +348,13 @@ def generate_split(split, n_samples, speech_entries, conversation_entries,
             target_len_s=TARGET_LEN_SEC,
         )
 
+        floor_material = rng.choice(list(FLOOR_MATERIALS.values()))
         room = ir.initialize_room(
             room_dim=ROOM_DIM,
             fs=TARGET_SR,
             sound_sources=[(s["pos"], s["signal"], s["delay"]) for s in sources],
             mic_locations=MIC_LOCS_TEMPLATE,
-            floor_material=FLOOR_MATERIAL,
+            floor_material=floor_material,
         )
 
         target_snr_db = rng.uniform(*cfg["snr_range_db"])
@@ -369,7 +374,7 @@ def generate_split(split, n_samples, speech_entries, conversation_entries,
             split=split,
             sample_id=sample_id,
             room_dim=ROOM_DIM,
-            floor_absorption=FLOOR_MATERIAL.energy_absorption,
+            floor_absorption=floor_material.energy_absorption,
             fs=TARGET_SR,
             target_len=TARGET_LEN,
             target_snr_db=target_snr_db,
@@ -396,7 +401,10 @@ def write_config_snapshot(args, speech_pool, conversation_pool, background_pool,
     snap = {
         "cli_args": vars(args), "corpus_batch": CORPUS_BATCH, "global_seed": GLOBAL_SEED,
         "fs": TARGET_SR, "target_len_sec": TARGET_LEN_SEC, "room_dim": ROOM_DIM,
-        "floor_absorption": metadata._to_jsonable(FLOOR_MATERIAL.energy_absorption),
+        "floor_materials": {
+            name: metadata._to_jsonable(material.energy_absorption)
+            for name, material in FLOOR_MATERIALS.items()
+        },
         "mic_locations_template": MIC_LOCS_TEMPLATE.tolist(), "ref_mic_idx": 0,
         "mic_height": MIC_HEIGHT, "source_height": SOURCE_HEIGHT,
         "speech_dist_range": SPEECH_DIST_RANGE, "default_bg_dist_range": DEFAULT_BG_DIST_RANGE,
