@@ -274,6 +274,8 @@ def load_idmt_entries(manifest_csv):
         for row in csv.DictReader(f):
             if str(row.get("exclude", "False")).lower() in ("true", "1"):
                 continue
+            if row["kind"] != "vehicle_event":
+                continue
             pool[row["split"]].append({
                 "file": row["path"],
                 "corpus": "idmt",

@@ -36,9 +36,9 @@ from splitting import (build_speech_pool_from_manifests, build_background_pool,
 # (gebaut mit build_librispeech_manifest.py). dev-clean = der "val"-Split --
 # LibriSpeech nennt Validation nur "dev" statt "val", ist derselbe Zweck.
 LIBRISPEECH_MANIFESTS = {
-    "train": "./manifest_train.csv",   # aus train-clean-100
-    "val":   "./manifest_val.csv",     # aus dev-clean
-    "test":  "./manifest_test.csv",    # aus test-clean
+    "train": "./data/speech/librispeech_manifest_train-clean-100.csv", # aus train-clean-100
+    "val":   "./data/speech/librispeech_manifest_val-clean.csv", # aus dev-clean
+    "test":  "./data/speech/librispeech_manifest_test-clean.csv", # aus test-clean
 }
 SONYC_FILES = sorted(Path("./data/noise/sonyc").glob("*.wav"))                    
 DEMAND_MANIFEST = "./data/noise/demand_segments/demand_segments.csv"   # 10-s-Segmente + Split            

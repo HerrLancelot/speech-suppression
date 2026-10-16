@@ -7,3 +7,5 @@ __pycache__/
 noise/
 ls_sample/
 .venv/
+dataset/
+dataset_test/
