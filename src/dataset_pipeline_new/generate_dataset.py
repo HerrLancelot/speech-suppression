@@ -76,19 +76,30 @@ CORPUS_WEIGHTS = {"sonyc": 1.0, "idmt": 0.6, "demand": 0.25}
 
 CONVERSATION_PROB = 0.3          # Anteil Szenen mit 2 Sprechern/Positionen
 N_CONVERSATION_POSITIONS = 2     # fest: 2 Sprecher, je 1 Turn (kein Bereich mehr noetig)
+
+# Bewegte Sprecher: ein Sample ist entweder komplett statisch oder alle seine
+# Sprecher laufen auf einer Geraden (Details: moving_sources.py)
+MOVING_PROB = 0.5                # Anteil bewegter Samples (nur wenn keine festen Bedingungen)
+MOVING_SPEED_RANGE = (0.12, 0.4)  # m/s (NBSS CHiME3-Moving: 0.12-0.4)
+MOVING_STEP_M = 0.05             # Positionsabstand zwischen zwei RIRs entlang der Bahn
 SHORT_UTT_MAX_S = 4.0            # Pool-Filter fuer Conversation-Turns (manifest duration_s)
 
-N_SAMPLES = {"train": 2000, "val": 300, "test": 300}
+N_SAMPLES = {"train": 2000, "val": 320, "test": 320}
 
 # Faktorielles Design fuer Val/Test: jede Bedingung kommt gleich oft vor
-# (Sample i bekommt Bedingung i % 4), statt per Zufall mit Wahrscheinlichkeiten.
-# n_bg ist (min, max_exklusiv) wie N_BG_SOURCES_RANGE.
-BALANCED_CONDITIONS = [
-    {"conversation": False, "n_bg": (1, 2)},   # 1 Sprecher, 1 Hintergrundquelle
-    {"conversation": False, "n_bg": (2, 4)},   # 1 Sprecher, 2-3 Hintergrundquellen
-    {"conversation": True,  "n_bg": (1, 2)},   # Gespraech,  1 Hintergrundquelle
-    {"conversation": True,  "n_bg": (2, 4)},   # Gespraech,  2-3 Hintergrundquellen
-]
+# (Sample i bekommt Bedingung i % Anzahl_Bedingungen), statt per Zufall.
+# Anzahl Hintergrundquellen: je Stufe (min, max_exklusiv) wie N_BG_SOURCES_RANGE.
+# Stufe (1, 2) streichen -> nur Szenen mit mehreren Hintergruenden.
+BALANCED_BG_LEVELS = [(1, 2), (2, 3), (3, 4), (4, 5)]    # genau 1, 2 bzw. 3 Quellen + 4
+
+BALANCED_CONDITIONS = [{"conversation": conv, "n_bg": bg}
+                       for conv in (False, True) for bg in BALANCED_BG_LEVELS]
+
+# Val/Test zusaetzlich mit "moving" faktoriell: 2 (Einzel/Gespraech) x 3 (Quellen)
+# x 2 (statisch/bewegt) = 12 Bedingungen; erste Haelfte statisch, zweite bewegt.
+# N_SAMPLES fuer val/test am besten ein Vielfaches von 12 (300 = 25 pro Bedingung).
+BALANCED_CONDITIONS_MOVING = [{**c, "moving": m} for m in (False, True)
+                              for c in BALANCED_CONDITIONS]
 
 # Parameter PRO SPLIT. Was hier nicht steht, kommt aus den globalen Werten oben
 # (SNR_RANGE_DB, N_BG_SOURCES_RANGE, CONVERSATION_PROB, CORPUS_WEIGHTS).
@@ -97,8 +108,8 @@ BALANCED_CONDITIONS = [
 # conversation_prob und n_bg_sources_range).
 SPLIT_OVERRIDES = {
     "train": {},                                   # natuerlicher Mix
-    "val":   {"conditions": BALANCED_CONDITIONS},
-    "test":  {"conditions": BALANCED_CONDITIONS},
+    "val":   {"conditions": BALANCED_CONDITIONS_MOVING},
+    "test":  {"conditions": BALANCED_CONDITIONS_MOVING},
 }
 CORPUS_BATCH = "v2_librispeech_sonyc_demand_idmt"
 GLOBAL_SEED = 42
@@ -256,6 +267,7 @@ def split_config(split):
         "snr_range_db": SNR_RANGE_DB,
         "n_bg_sources_range": N_BG_SOURCES_RANGE,
         "conversation_prob": CONVERSATION_PROB,
+        "moving_prob": MOVING_PROB,
         "corpus_weights": CORPUS_WEIGHTS,
         "conditions": None,
     }
@@ -294,6 +306,7 @@ def generate_split(split, n_samples, speech_entries, conversation_entries,
         meta_path.unlink(missing_ok=True)
         shutil.rmtree(out_audio_dir, ignore_errors=True)
     n_clipped = 0
+    n_moving = 0
 
     by_corpus = {}
     for idx, e in enumerate(background_entries):
@@ -303,11 +316,15 @@ def generate_split(split, n_samples, speech_entries, conversation_entries,
         sample_id = f"{split}_{i:06d}"
         seed = sample_seed(base_seed, sample_id)
         rng = np.random.default_rng(seed)
+        # eigener Generator fuer die Bewegung: aendert nichts an der restlichen Szene
+        rng_move = np.random.default_rng(sample_seed(base_seed, sample_id + ":move"))
 
         # Bedingung dieses Samples: festes Design (Sample i -> Bedingung i % n),
         # sonst zufaellig ueber conversation_prob / n_bg_sources_range
         cond = cfg["conditions"][i % len(cfg["conditions"])] if cfg["conditions"] else {}
         bg_range = cond.get("n_bg", cfg["n_bg_sources_range"])
+        is_moving = bool(cond["moving"]) if "moving" in cond \
+            else bool(rng_move.random() < cfg["moving_prob"])
 
         # 2 Sprecher/Positionen, je 1 Turn (nicht mehr -- siehe Poolgroessen-Check oben)
         want_conv = cond["conversation"] if "conversation" in cond \
@@ -346,20 +363,27 @@ def generate_split(split, n_samples, speech_entries, conversation_entries,
             n_conversation_positions=N_CONVERSATION_POSITIONS,
             fs=TARGET_SR,
             target_len_s=TARGET_LEN_SEC,
+            moving=is_moving,
+            move_rng=rng_move,
+            speed_range=MOVING_SPEED_RANGE,
         )
+        n_moving += any(s["velocity"] is not None for s in sources)
 
         floor_material = rng.choice(list(FLOOR_MATERIALS.values()))
         room = ir.initialize_room(
             room_dim=ROOM_DIM,
             fs=TARGET_SR,
-            sound_sources=[(s["pos"], s["signal"], s["delay"]) for s in sources],
+            # nur statische Quellen in den Raum; bewegte rendert ir.simulate()
+            sound_sources=[(s["pos"], s["signal"], s["delay"]) for s in sources
+                           if s["velocity"] is None],
             mic_locations=MIC_LOCS_TEMPLATE,
             floor_material=floor_material,
         )
 
         target_snr_db = rng.uniform(*cfg["snr_range_db"])
         mixture, speech_target, background_target, achieved_snr_db, peaks, exceeds = ir.simulate(
-            room, sources, target_snr_db=target_snr_db, ref_mic_idx=0, target_len=TARGET_LEN
+            room, sources, target_snr_db=target_snr_db, ref_mic_idx=0, target_len=TARGET_LEN,
+            moving_step_m=MOVING_STEP_M,
         )
 
         if exceeds:
@@ -389,9 +413,10 @@ def generate_split(split, n_samples, speech_entries, conversation_entries,
 
         if (i + 1) % 100 == 0:
             print(f"[{split}] {i + 1}/{n_samples} Samples erzeugt "
-                  f"({n_clipped} mit Peak > 1.0 bisher)")
+                  f"({n_clipped} mit Peak > 1.0 bisher, {n_moving} bewegt)")
 
-    print(f"[{split}] fertig: {n_samples} Samples, {n_clipped} davon mit Peak > 1.0")
+    print(f"[{split}] fertig: {n_samples} Samples, {n_clipped} davon mit Peak > 1.0, "
+          f"{n_moving} mit bewegten Sprechern")
 
 
 def write_config_snapshot(args, speech_pool, conversation_pool, background_pool, n_by_split):
@@ -409,6 +434,7 @@ def write_config_snapshot(args, speech_pool, conversation_pool, background_pool,
         "mic_height": MIC_HEIGHT, "source_height": SOURCE_HEIGHT,
         "speech_dist_range": SPEECH_DIST_RANGE, "default_bg_dist_range": DEFAULT_BG_DIST_RANGE,
         "bg_ref_rms": BG_REF_RMS, "event_fade_sec": EVENT_FADE_SEC,
+        "moving_speed_range": MOVING_SPEED_RANGE, "moving_step_m": MOVING_STEP_M,
         "n_conversation_positions": N_CONVERSATION_POSITIONS, "short_utt_max_s": SHORT_UTT_MAX_S,
         "sources": {"librispeech_manifests": LIBRISPEECH_MANIFESTS, "idmt_manifest": IDMT_MANIFEST,
                     "demand_manifest": DEMAND_MANIFEST, "sonyc_annotations": SONYC_ANNOTATIONS_CSV},
@@ -435,6 +461,9 @@ def main(argv=None):
                     help="Anzahl Samples fuer die gewaehlten Splits")
     ap.add_argument("--conversation-prob", type=float, default=None,
                     help="Anteil Gespraechsszenen (ersetzt feste Bedingungen)")
+    ap.add_argument("--moving-prob", type=float, default=None,
+                    help="Anteil Samples mit bewegten Sprechern, 0 = alles statisch "
+                         "(ersetzt feste Bedingungen)")
     ap.add_argument("--n-bg", nargs=2, type=int, metavar=("MIN", "MAX_EXKL"), default=None,
                     help="Anzahl Hintergrundquellen, z.B. '1 2' = immer genau 1, "
                          "'2 4' = 2 oder 3 (ersetzt feste Bedingungen)")
@@ -450,9 +479,12 @@ def main(argv=None):
         ov = SPLIT_OVERRIDES.setdefault(split, {})
         if args.conversation_prob is not None:
             ov["conversation_prob"] = args.conversation_prob
+        if args.moving_prob is not None:
+            ov["moving_prob"] = args.moving_prob
         if args.n_bg is not None:
             ov["n_bg_sources_range"] = tuple(args.n_bg)
-        if args.no_conditions or args.conversation_prob is not None or args.n_bg is not None:
+        if (args.no_conditions or args.conversation_prob is not None
+                or args.n_bg is not None or args.moving_prob is not None):
             ov["conditions"] = None
 
     speech_pool, conversation_pool, background_pool = build_pools()

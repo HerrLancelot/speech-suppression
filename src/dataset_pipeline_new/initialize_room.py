@@ -6,7 +6,11 @@ import numpy as np
 import pyroomacoustics as pra
 
 import audio_prep
+import moving_sources
 from splitting import CATEGORY_DIST_RANGES, CATEGORY_HEIGHT_RANGES
+
+MAX_ORDER = 1            # nur Direktpfad + einfache Reflexion ueber den Boden
+AIR_ABSORPTION = True
 
 
 def initialize_room(room_dim, fs, sound_sources, mic_locations, floor_material):
@@ -23,8 +27,8 @@ def initialize_room(room_dim, fs, sound_sources, mic_locations, floor_material):
         room_dim,
         fs=fs,
         materials=materials,
-        max_order=1,          # nur Direktpfad + einfache Reflexion ueber den Boden
-        air_absorption=True,
+        max_order=MAX_ORDER,
+        air_absorption=AIR_ABSORPTION,
     )
 
     room_center = np.array([room_dim[0] / 2, room_dim[1] / 2, 0])
@@ -37,20 +41,44 @@ def initialize_room(room_dim, fs, sound_sources, mic_locations, floor_material):
     mic_locs[1] += room_center[1]
     room.add_microphone_array(mic_locs)
 
+    # Parameter fuer bewegte Quellen: dieselbe Raumkonfiguration, damit die
+    # RIRs entlang der Bahn zu den statischen Quellen passen (moving_sources.py).
+    room.moving_cfg = dict(room_dim=room_dim, fs=fs, materials=materials,
+                           max_order=MAX_ORDER, air_absorption=AIR_ABSORPTION,
+                           mic_locs=mic_locs, room_center=room_center)
+
+    # sound_sources: nur STATISCHE Quellen (pos, signal, delay). Bewegte
+    # Sprecher (source["velocity"] != None) rendert simulate() separat.
     for pos, signal, delay in sound_sources:
         room.add_source(to_room_coords(pos), signal=signal, delay=delay)
 
     return room
 
 
-def simulate(room, sound_sources, target_snr_db, ref_mic_idx=0, target_len=None):
-    premix = room.simulate(return_premix=True)  # shape: (n_sources, n_mics, n_samples)
+def simulate(room, sound_sources, target_snr_db, ref_mic_idx=0, target_len=None,
+             moving_step_m=0.05):
+    """sound_sources: ALLE Quellen der Szene (dicts). Der Raum enthaelt nur die
+    statischen; bewegte Sprecher (velocity != None) werden hier gerendert."""
+    static_sources = [s for s in sound_sources if s.get("velocity") is None]
+    moving = [s for s in sound_sources if s.get("velocity") is not None]
 
-    speech_idx = [i for i, s in enumerate(sound_sources) if s["role"] == "speech"]
-    background_idx = [i for i, s in enumerate(sound_sources) if s["role"] == "background"]
+    premix = room.simulate(return_premix=True)  # shape: (n_static, n_mics, n_samples)
+
+    speech_idx = [i for i, s in enumerate(static_sources) if s["role"] == "speech"]
+    background_idx = [i for i, s in enumerate(static_sources) if s["role"] == "background"]
 
     speech_multi = premix[speech_idx].sum(axis=0)        # (n_mics, n_samples)
     background_multi = premix[background_idx].sum(axis=0)
+
+    for s in moving:
+        y = moving_sources.render_moving_source(s, room.moving_cfg, step_m=moving_step_m)
+        d = int(np.floor(s["delay"] * room.fs))          # wie pyroomacoustics
+        need = d + y.shape[1]
+        if need > speech_multi.shape[1]:
+            pad = ((0, 0), (0, need - speech_multi.shape[1]))
+            speech_multi = np.pad(speech_multi, pad)
+            background_multi = np.pad(background_multi, pad)
+        speech_multi[:, d:need] += y
 
     # Erst auf Zielleange kuerzen, dann den SNR bestimmen -- sonst zaehlen
     # Anteile mit, die spaeter abgeschnitten werden (z.B. lange Conversation-Turns).
@@ -106,7 +134,8 @@ def generate_scene(speech_entry=None, speech_entries=None, background_entries=No
                     n_conversation_positions=2,
                     turn_gap_range=(0.1, 0.5),
                     fs=16000,
-                    target_len_s=None):
+                    target_len_s=None,
+                    moving=False, move_rng=None, speed_range=(0.1, 0.5)):
     """
     Nicht-Conversation-Fall: speech_entry (ein dict mit "signal"/"file"/...).
     Conversation-Fall: speech_entries (Liste mehrerer fertig segmentierter
@@ -118,6 +147,12 @@ def generate_scene(speech_entry=None, speech_entries=None, background_entries=No
         Abstand (turn_gap_range) alterniert.
     background_entries: Liste von dicts mit "signal", "file", "corpus",
                          "category" (bereits geladene/vorbereitete Signale)
+
+    moving: alle Sprecher der Szene bewegen sich auf einer Geraden
+        (Geschwindigkeit/Richtung aus move_rng, getrennt von rng, damit die
+        restliche Szene bei gleichem Seed identisch zur statischen bleibt;
+        Bahn bleibt im Bereich speech_dist_range). source["velocity"] = [vx, vy, 0]
+        in m/s, bei statischen Quellen None.
 
     Nutzt CATEGORY_DIST_RANGES fuer die Hintergrund-Platzierung; Kategorien
     ohne Eintrag dort fallen auf default_bg_dist_range zurueck.
@@ -178,6 +213,17 @@ def generate_scene(speech_entry=None, speech_entries=None, background_entries=No
             "text": speech_entry.get("text"),
         }]
 
+    for s in sources:                      # bisher nur Sprecher
+        s["velocity"] = None
+        if moving:
+            duration = len(s["signal"]) / fs
+            if target_len_s is not None:
+                duration = min(duration, target_len_s - s["delay"])
+            v = moving_sources.sample_linear_motion(
+                s["pos"], max(duration, 0.0), move_rng,
+                speed_range=speed_range, dist_range=speech_dist_range)
+            s["velocity"] = None if v is None else v.tolist()   # None = Fallback statisch
+
     n_bg = rng.integers(*n_bg_sources_range)
     n_bg = min(n_bg, len(background_entries))  # nicht mehr ziehen als vorhanden
     chosen_indices = rng.choice(len(background_entries), size=n_bg, replace=False)
@@ -200,6 +246,7 @@ def generate_scene(speech_entry=None, speech_entries=None, background_entries=No
             "signal": entry["signal"],
             "delay": 0,
             "role": "background",
+            "velocity": None,
             "file": entry["file"],
             "speaker_id": None,
             "corpus": entry.get("corpus"),

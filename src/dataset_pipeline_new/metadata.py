@@ -45,6 +45,8 @@ def save_metadata(out_dir, split, sample_id, room_dim, floor_absorption,
         "n_bg_sources": len(bg),
         "n_bg_events": sum(1 for s in bg if s.get("clip_type") == "event"),
         "n_bg_beds": sum(1 for s in bg if s.get("clip_type") == "bed"),
+        # bewegte Sprecher: True, wenn mindestens ein Sprecher eine Geschwindigkeit hat
+        "is_moving": any(s["role"] == "speech" and s.get("velocity") is not None for s in sources),
         "sources": [
             {
                 "role": s["role"],
@@ -62,6 +64,7 @@ def save_metadata(out_dir, split, sample_id, room_dim, floor_absorption,
                 "distance": s["distance"],
                 "azimuth": s["azimuth"],
                 "delay": s["delay"],
+                "velocity": s.get("velocity"),   # [vx, vy, vz] in m/s, None = statisch
             }
             for s in sources
         ],
