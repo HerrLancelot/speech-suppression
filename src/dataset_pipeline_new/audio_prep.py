@@ -11,6 +11,7 @@ harten Wertebereich hat).
 import numpy as np
 from pathlib import Path
 from scipy.io import wavfile
+from scipy.signal import fftconvolve
 
 
 def rms(x, eps=1e-10):
@@ -89,6 +90,47 @@ def prepare_event(signal, target_len, rng, fade_len=480, ref_rms=None):
     frame = np.zeros(target_len, dtype=np.float32)
     frame[onset:onset + n] = sig
     return frame, onset
+
+
+def make_loopable(x, xfade=1600):
+    """Kuerzt x um xfade Samples und blendet das Ende (equal-power) in den
+    Anfang ein. Das Ergebnis ist periodisch ohne Sprung an der Naht -> kann
+    zirkulaer verschoben/getiled werden, ohne Klick."""
+    x = np.asarray(x, dtype=np.float32)
+    n = len(x)
+    f = min(int(xfade), n // 4)
+    if f < 2:
+        return x.copy()
+    t = np.linspace(0.0, np.pi / 2, f, dtype=np.float32)
+    y = x[:n - f].copy()
+    y[:f] = x[:f] * np.sin(t) + x[n - f:] * np.cos(t)
+    return y
+
+
+def decorrelated_copies(signal, k, target_len, rng, xfade=1600, allpass_taps=512):
+    """k gegenseitig dekorrelierte Kopien EINES Hintergrundsignals (Basis fuer
+    ein diffuses Feld). Identische Signale auf mehreren Positionen waeren
+    kohaerent (-> Kammfilter / eine Quelle mit anderer Richtung), kein diffuses
+    Feld. Dekorrelation durch (1) gleichmaessig verteilte zirkulaere
+    Zeitversaetze und (2) einen zufaelligen Allpass (Betrag 1, Zufallsphase)
+    je Kopie -- (2) bricht die Kohaerenz auch bei tonalen/periodischen
+    Geraeuschen. Gesamtleistung der k Kopien = Leistung des Originals
+    (je Kopie 1/sqrt(k)), damit das Feld nicht lauter wird als ein Punktbed.
+    Rueckgabe: Array (k, target_len), float32."""
+    loop = make_loopable(signal, xfade)
+    period = len(loop)
+    spacing = period / k
+    shifts = (np.arange(k) * spacing + rng.uniform(0, 0.5 * spacing, size=k)
+              + rng.integers(0, period)).astype(np.int64) % period
+    out = np.empty((k, target_len), dtype=np.float32)
+    for i, s in enumerate(shifts):
+        y = loop[(np.arange(target_len) + s) % period]
+        ph = rng.uniform(-np.pi, np.pi, allpass_taps // 2 + 1)
+        ph[0] = 0.0
+        ph[-1] = 0.0                                  # DC / Nyquist reell
+        h = np.fft.irfft(np.exp(1j * ph), n=allpass_taps)
+        out[i] = fftconvolve(y, h, mode="full")[:target_len] / np.sqrt(k)
+    return out
 
 
 def peak_diagnostics(mixture, speech_target, background_target):

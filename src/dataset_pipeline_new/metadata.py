@@ -21,10 +21,16 @@ def _to_jsonable(obj):
 def save_metadata(out_dir, split, sample_id, room_dim, floor_absorption,
                    fs, target_len, target_snr_db, achieved_snr_db,
                    peaks, exceeds_unit_range, sources, output_paths,
-                   corpus_batch, seed):
+                   corpus_batch, seed, wall=None):
     # Szenen-Flags aus den tatsaechlich verwendeten Quellen ableiten
     n_speech = sum(1 for s in sources if s["role"] == "speech")
-    bg = [s for s in sources if s["role"] == "background"]
+    bg_all = [s for s in sources if s["role"] == "background"]
+    # LOGISCHE Hintergruende: alle Kopien eines diffusen Beds teilen sich eine bg_id
+    # und zaehlen als einer (Quellen ohne bg_id zaehlen einzeln).
+    groups = {}
+    for i, s in enumerate(bg_all):
+        groups.setdefault(s.get("bg_id", f"_{i}"), s)
+    bg = list(groups.values())
 
     entry = {
         "sample_id": sample_id,
@@ -42,7 +48,11 @@ def save_metadata(out_dir, split, sample_id, room_dim, floor_absorption,
         # Szenen-Flags fuer die spaetere Auswertung nach Bedingung
         "is_conversation": n_speech > 1,
         "n_speech_turns": n_speech,
-        "n_bg_sources": len(bg),
+        "n_bg_sources": len(bg),                 # logische Hintergruende (diffus = 1)
+        "n_bg_point_sources": len(bg_all),       # tatsaechlich simulierte Hintergrundquellen
+        "is_diffuse": any(s.get("diffuse") for s in bg_all),
+        "n_diffuse_sources": sum(1 for s in bg_all if s.get("diffuse")),
+        "wall": wall,                            # None oder {side, distance, absorption}
         "n_bg_events": sum(1 for s in bg if s.get("clip_type") == "event"),
         "n_bg_beds": sum(1 for s in bg if s.get("clip_type") == "bed"),
         # bewegte Sprecher: True, wenn mindestens ein Sprecher eine Geschwindigkeit hat
@@ -65,6 +75,10 @@ def save_metadata(out_dir, split, sample_id, room_dim, floor_absorption,
                 "azimuth": s["azimuth"],
                 "delay": s["delay"],
                 "velocity": s.get("velocity"),   # [vx, vy, vz] in m/s, None = statisch
+                "bg_id": s.get("bg_id"),
+                "diffuse": s.get("diffuse"),
+                "diffuse_idx": s.get("diffuse_idx"),
+                "diffuse_n": s.get("diffuse_n"),
             }
             for s in sources
         ],
