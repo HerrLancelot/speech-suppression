@@ -80,7 +80,7 @@ def build_speech_pool_from_manifests(manifest_by_split):
         erzeugt, je EIN Manifest pro offiziellem LibriSpeech-Split-Ordner).
     Rueckgabe: dict split -> Liste von {"file", "speaker_id", "duration_s", "text"}.
     """
-    pool = {"train": [], "val": [], "test": []}
+    pool = {"train": [], "val": [], "test": [], "scad_holdout": []}
     for split, manifest_csv in manifest_by_split.items():
         if manifest_csv is None or not Path(manifest_csv).exists():
             continue
@@ -92,6 +92,13 @@ def build_speech_pool_from_manifests(manifest_by_split):
                     "duration_s": float(row["duration_s"]) if row.get("duration_s") else None,
                     "text": row.get("text") or None,
                 })
+                if split == "test":
+                    pool["scad_holdout"].append({
+                        "file": row["file"],
+                        "speaker_id": row["speaker_id"],
+                        "duration_s": float(row["duration_s"]) if row.get("duration_s") else None,
+                        "text": row.get("text") or None,
+                    })
     return pool
 
 

@@ -20,6 +20,10 @@ import numpy as np
 import librosa
 import pyroomacoustics as pra
 
+import json
+import pandas as pd
+from sklearn.model_selection import StratifiedGroupKFold
+
 import audio_prep
 import initialize_room as ir
 import metadata
@@ -105,7 +109,7 @@ WALL_DIST_RANGE = (3.5, 8.0)          # m, Abstand Array -> Wand
 WALL_ABSORPTION_RANGE = (0.03, 0.20)  # Energie-Absorption (glatte Fassade ... rauer/teilabsorbierend)
 WALL_MARGIN_M = 0.5                   # Mindestabstand der Quellen zur Wand (siehe wall_local_limit)
 
-N_SAMPLES = {"train": 2000, "val": 320, "test": 320,
+N_SAMPLES = {"train": 16000, "val": 320, "test": 320,
              # Stress-Sets: gleiche 320 Szenen wie "test" (gleiche Seeds), nur diffus
              # und/oder mit Wand -> gepaarter Vergleich je Sample moeglich
              "test_diffuse": 320, "test_wall": 320, "test_diffuse_wall": 320}
@@ -238,6 +242,40 @@ def build_conversation_pool(speech_pool):
         for split, entries in speech_pool.items()
     }
 
+def load_sonyc_sensor_map(annotations_csv_path):
+    # Ich gehe davon aus, dass deine Annotations-CSV eine Spalte "sensor_id" hat
+    # (bei SONYC-UST v2 ist das meines Wissens so, bitte pruefen).
+    df = pd.read_csv(annotations_csv_path, usecols=["audio_filename", "sensor_id"])
+    return dict(zip(df["audio_filename"], df["sensor_id"]))
+
+
+def carve_scad_holdout(pool, sensor_map, n_splits=2, seed=42,
+                       out_json="scad_holdout_files.json"):
+    """Verschiebt ~1/n_splits der SCAD-tauglichen SONYC-Train-Eintraege nach
+    pool['scad_holdout'] (stratifiziert nach Label, gruppiert nach Sensor)."""
+    train = pool["train"]
+    idx = [i for i, e in enumerate(train)
+           if e["corpus"] == "sonyc" and e["scad_clean_label"] is not None]
+    labels = [train[i]["scad_clean_label"] for i in idx]
+    names = [Path(train[i]["file"]).name for i in idx]
+    groups = [sensor_map.get(n, n) for n in names]  # ohne Sensor: jede Datei eigene Gruppe
+
+    sgkf = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    _, hold_pos = next(sgkf.split(np.zeros(len(idx)), labels, groups))
+    hold_idx = {idx[p] for p in hold_pos}
+
+    pool["scad_holdout"] = [train[i] for i in sorted(hold_idx)]
+    pool["train"] = [e for i, e in enumerate(train) if i not in hold_idx]
+
+    # Reproduzierbarkeit: Liste der Holdout-Dateien festhalten
+    with open(out_json, "w") as f:
+        json.dump(sorted(Path(e["file"]).name for e in pool["scad_holdout"]), f, indent=1)
+
+    print(f"SCAD-Holdout: {len(pool['scad_holdout'])} Dateien, "
+          f"Train-Pool danach: {len(pool['train'])}")
+    print(pd.Series([e["scad_clean_label"] for e in pool["scad_holdout"]]).value_counts())
+    return pool
+
 
 # 4) POOLS AUFBAUEN (einmalig, Split-Zuordnung passiert HIER)
 def build_pools():
@@ -287,8 +325,11 @@ def build_pools():
         background_files_with_corpus, sonyc_category_map, scad_clean_map,
         idmt_pool=idmt_pool, demand_pool=demand_pool, sonyc_split_map=sonyc_split_map,
     )
+
+    sensor_map = load_sonyc_sensor_map(SONYC_ANNOTATIONS_CSV)
+    background_pool = carve_scad_holdout(background_pool, sensor_map, n_splits=3, seed=42)
  
-    for split in ("train", "val", "test"):
+    for split in ("train", "val", "test", "scad_holdout"):
         n_scad = sum(1 for e in background_pool[split] if e["scad_clean_label"])
         print(f"[{split}] Sprecher-Dateien: {len(speech_pool[split])} "
               f"(davon {len(conversation_pool[split])} <= {SHORT_UTT_MAX_S}s fuer Conversation), "
