@@ -88,7 +88,7 @@ def initialize_room(room_dim, fs, sound_sources, mic_locations, floor_material, 
 
 
 def simulate(room, sound_sources, target_snr_db, ref_mic_idx=0, target_len=None,
-             moving_step_m=0.05):
+             moving_step_m=0.05, return_all_channels=False):
     """sound_sources: ALLE Quellen der Szene (dicts). Der Raum enthaelt nur die
     statischen; bewegte Sprecher (velocity != None) werden hier gerendert."""
     static_sources = [s for s in sound_sources if s.get("velocity") is None]
@@ -125,13 +125,13 @@ def simulate(room, sound_sources, target_snr_db, ref_mic_idx=0, target_len=None,
     background_multi = background_multi * scale
 
     mixture = speech_multi + background_multi
-    speech_target = speech_multi[ref_mic_idx]
-    background_target = background_multi[ref_mic_idx]
-
     if target_len is not None:
         mixture = mixture[:, :target_len]
-        speech_target = speech_target[:target_len]
-        background_target = background_target[:target_len]
+        speech_multi = speech_multi[:, :target_len]
+        background_multi = background_multi[:, :target_len]
+
+    speech_target = speech_multi[ref_mic_idx]
+    background_target = background_multi[ref_mic_idx]
 
     # gleiche (aktive-Anteile-)Definition wie beim Skalieren
     achieved_snr_db = 20 * np.log10(
@@ -141,6 +141,8 @@ def simulate(room, sound_sources, target_snr_db, ref_mic_idx=0, target_len=None,
         mixture, speech_target, background_target
     )
 
+    if return_all_channels:
+        return mixture, speech_multi, background_multi, achieved_snr_db, peaks, exceeds_unit_range
     return mixture, speech_target, background_target, achieved_snr_db, peaks, exceeds_unit_range
 
 

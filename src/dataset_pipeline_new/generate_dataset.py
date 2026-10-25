@@ -53,6 +53,8 @@ TARGET_SR = 16000
 TARGET_LEN_SEC = 10.0
 TARGET_LEN = int(TARGET_LEN_SEC * TARGET_SR)
 
+PERMS = [[(i + k) % 4 for i in range(4)] for k in range(4)]
+
 SNR_RANGE_DB = (-5.0, 15.0)
 SPEECH_DIST_RANGE = (1.0, 3.0)
 DEFAULT_BG_DIST_RANGE = (1.0, 8.0)   # Fallback fuer Kategorie "unknown"
@@ -358,7 +360,7 @@ def split_config(split):
 
 
 def generate_split(split, n_samples, speech_entries, conversation_entries,
-                    background_entries, base_seed, overwrite=False, out_name=None):
+                    background_entries, base_seed, overwrite=False, out_name=None,rotation_check=False):
     """split = Pool-/Seed-Name (train/val/test); out_name = Name der Ausgabe und
     der Konfiguration (Standard: split). Stress-Sets: split="test", out_name="test_wall"."""
     name = out_name or split
@@ -381,6 +383,7 @@ def generate_split(split, n_samples, speech_entries, conversation_entries,
               f"zu klein -> diese Samples werden Einzelsprecher-Szenen.")
 
     out_audio_dir = Path(OUT_DIR) / name
+    rot_dirs = [Path(OUT_DIR) / f"rot{k}" / name for k in range(4)]
     meta_path = Path(OUT_DIR) / f"{name}_metadata.jsonl"
     # save_metadata() HAENGT an. Ohne diese Pruefung entstuenden bei einem
     # erneuten Lauf doppelte Metadaten-Zeilen.
@@ -500,11 +503,17 @@ def generate_split(split, n_samples, speech_entries, conversation_entries,
         target_snr_db = rng.uniform(*cfg["snr_range_db"])
         mixture, speech_target, background_target, achieved_snr_db, peaks, exceeds = ir.simulate(
             room, sources, target_snr_db=target_snr_db, ref_mic_idx=0, target_len=TARGET_LEN,
-            moving_step_m=MOVING_STEP_M,
+            moving_step_m=MOVING_STEP_M, return_all_channels=rotation_check,
         )
 
         if exceeds:
             n_clipped += 1
+
+        if rotation_check:
+            for k, p in enumerate(PERMS):
+                audio_prep.save_sample(sample_id, mixture[p], speech_target[p[0]],
+                                    background_target[p[0]], rot_dirs[k], TARGET_SR)
+            continue          # keine Metadaten nötig, der Loader kommt ohne aus
 
         output_paths = audio_prep.save_sample(
             sample_id, mixture, speech_target, background_target, out_audio_dir, TARGET_SR
@@ -598,6 +607,8 @@ def main(argv=None):
                     help="feste Bedingungen (BALANCED_CONDITIONS) ausschalten, zufaellig mischen")
     ap.add_argument("--overwrite", action="store_true",
                     help="vorhandene Ausgabe der gewaehlten Splits loeschen und neu erzeugen")
+    ap.add_argument("--rotation-check", action="store_true",
+                    help="Testset in 4 gedrehten Kanalreihenfolgen schreiben (OUT_DIR/rot0..rot3)")
     args = ap.parse_args(argv)
 
     if args.out_dir:
@@ -633,6 +644,7 @@ def main(argv=None):
             background_entries=background_pool[EVAL_SET_POOL.get(split, split)],
             base_seed=GLOBAL_SEED,
             overwrite=args.overwrite,
+            rotation_check=args.rotation_check,
         )
         print(f"[{split}] Dauer: {time.time() - t0:.1f}s")
 
