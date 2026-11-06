@@ -148,6 +148,22 @@ SPLIT_OVERRIDES = {
 # Stress-Sets ziehen aus den Pools des "test"-Splits und verwenden dieselben Seeds
 # wie test (Sample i = dieselbe Szene, nur diffus/mit Wand).
 EVAL_SET_POOL = {"test_diffuse": "test", "test_wall": "test", "test_diffuse_wall": "test"}
+
+# SNR-Sweep: gleiche Szenen wie "test" (gleiche Seeds, Pool "test"), nur mit
+# festem SNR. Referenz-Bedingungen: punktfoermig, ohne Wand.
+SNR_SWEEP_DB = (-10, -5, 0, 5, 10, 15, 20) # -> -10 und 20 als Extrapolationspunkte, nicht im Training enthalten
+SNR_SWEEP_N = 400          # Vielfaches von 16 -> 25 Samples pro Bedingung
+
+def snr_set_name(snr_db):
+    return f"test_snr_{'m' if snr_db < 0 else ''}{abs(snr_db)}"
+
+for _snr in SNR_SWEEP_DB:
+    _n = snr_set_name(_snr)
+    N_SAMPLES[_n] = SNR_SWEEP_N
+    SPLIT_OVERRIDES[_n] = {"conditions": BALANCED_CONDITIONS_MOVING,
+                           "snr_range_db": (float(_snr), float(_snr))}
+    EVAL_SET_POOL[_n] = "test"
+
 CORPUS_BATCH = "v2_librispeech_sonyc_demand_idmt"
 GLOBAL_SEED = 42
 OUT_DIR = "dataset_out"

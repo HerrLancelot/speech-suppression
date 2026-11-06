@@ -8,5 +8,5 @@ noise/
 ls_sample/
 .venv/
 datasets/
-dataset_test/
+dataset_out/
 dataset_moving/
